@@ -6,7 +6,7 @@ use crossterm::{
 };
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 mod app;
@@ -248,9 +248,19 @@ fn run_app(
       app.handle_feed_update(update);
     }
 
+    // An animated image on screen is due for its next frame.
+    if app
+      .next_animation_frame
+      .is_some_and(|due| Instant::now() >= due)
+    {
+      app.dirty = true;
+    }
+
     let popup_showing = app.loading_state.should_show_popup()
       || app.show_help_popup
       || app.show_links_popup
+      || app.show_images_popup
+      || app.image_viewer.is_some()
       || app.show_toc_popup;
 
     // Only render when:
@@ -271,11 +281,15 @@ fn run_app(
 
     // Poll for key events.  Shorter timeout during animation so the spinner
     // updates smoothly; longer timeout when idle to reduce wake-ups.
-    let timeout = if popup_showing {
+    let mut timeout = if popup_showing {
       Duration::from_millis(50)
     } else {
       Duration::from_millis(200)
     };
+    // Wake early for the next animation frame, if one is pending.
+    if let Some(due) = app.next_animation_frame {
+      timeout = timeout.min(due.saturating_duration_since(Instant::now()));
+    }
     if poll(timeout)? {
       match event::read()? {
         Event::Key(key) if key.kind == KeyEventKind::Press => {

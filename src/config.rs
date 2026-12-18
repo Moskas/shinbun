@@ -91,6 +91,11 @@ pub struct UiConfig {
   #[serde(default = "default_show_images")]
   pub show_images: bool,
 
+  /// Play animated images (GIFs) in the entry view; when false they show
+  /// their first frame (default: true)
+  #[serde(default = "default_animate_images")]
+  pub animate_images: bool,
+
   /// Compact mode: hide the source-feed column in query-feed entry lists to
   /// leave more room for titles on narrow terminals (default: false)
   #[serde(default = "default_compact_mode")]
@@ -144,6 +149,10 @@ fn default_show_scrollbar() -> bool {
 }
 
 fn default_show_images() -> bool {
+  true
+}
+
+fn default_animate_images() -> bool {
   true
 }
 
@@ -411,6 +420,7 @@ link = "https://other.com/rss"
     assert!(ui.show_borders);
     assert!(ui.show_read_entries);
     assert!(ui.show_images);
+    assert!(ui.animate_images);
     assert!(!ui.compact_mode);
     assert_eq!(ui.entry_padding, 4);
     assert_eq!(ui.entry_max_width, None);

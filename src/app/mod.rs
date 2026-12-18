@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod display;
+pub mod image_viewer;
 pub mod input;
 pub mod loading;
 pub mod navigation;
@@ -14,17 +15,18 @@ pub use types::*;
 use crate::cache::FeedCache;
 use crate::config::{Feed as FeedConfig, GeneralConfig, QueryFeed, UiConfig};
 use crate::feeds::{self, Feed};
-use crate::image_cache::DiskImageCache;
+use crate::image_cache::{DecodedImage, DiskImageCache};
 use crate::query;
 use crate::theme::Theme;
-use crate::views::{entry_view, feeds_list_view, help_view, links_view, toc_view};
+use crate::views::{entry_view, feeds_list_view, help_view, images_view, links_view, toc_view};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use image::DynamicImage;
+
 use ratatui::prelude::*;
 use ratatui::widgets::TableState;
 use ratatui_image::picker::Picker;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
 
 pub struct App {
@@ -63,6 +65,12 @@ pub struct App {
   pub(crate) show_links_popup: bool,
   pub(crate) links_scroll: usize,
   pub(crate) links_selected: usize,
+  /// Image list popup (`Z`), modelled on the links popup.
+  pub(crate) show_images_popup: bool,
+  pub(crate) images_scroll: usize,
+  pub(crate) images_selected: usize,
+  /// Full-screen image viewer (`z`), when open.
+  pub(crate) image_viewer: Option<image_viewer::ImageViewer>,
   pub(crate) show_toc_popup: bool,
   pub(crate) toc_scroll: usize,
   pub(crate) toc_selected: usize,
@@ -96,7 +104,7 @@ pub struct App {
   /// Protocol picker for terminal image rendering (Kitty, Sixel, halfblocks fallback).
   pub(crate) picker: Picker,
   /// Cache of decoded images keyed by URL.
-  pub(crate) image_cache: HashMap<String, DynamicImage>,
+  pub(crate) image_cache: HashMap<String, DecodedImage>,
   /// On-disk cache of raw image bytes, so images are not re-downloaded on
   /// every run.
   pub(crate) image_disk_cache: DiskImageCache,
@@ -106,6 +114,8 @@ pub struct App {
   /// URLs whose fetch failed; they are not retried this session to avoid
   /// hammering slow or broken links, and only reported once.
   pub(crate) image_failed: HashSet<String>,
+  /// Last error for each failed image URL, shown in the image viewer.
+  pub(crate) image_errors: HashMap<String, String>,
   /// Limits concurrent image downloads/decodes to keep slow hardware usable.
   pub(crate) image_semaphore: Arc<Semaphore>,
   /// Cached entry-view segment layout; rebuilt when entry/width change.
@@ -114,6 +124,14 @@ pub struct App {
   pub(crate) show_images: bool,
   /// Runtime toggle for compact mode; initialized from ui_config.compact_mode.
   pub(crate) compact_mode: bool,
+  /// Start of the shared playback clock for animated images.
+  pub(crate) animation_epoch: Instant,
+  /// Playback position held while an overlay covers the entry view, so frames
+  /// stop changing (and re-emitting image data) underneath it.
+  animation_frozen_at: Option<Duration>,
+  /// When the next animation frame is due, if an animated image was visible in
+  /// the last render. The main loop redraws once this passes.
+  pub(crate) next_animation_frame: Option<Instant>,
 }
 
 impl App {
@@ -171,6 +189,10 @@ impl App {
       show_links_popup: false,
       links_scroll: 0,
       links_selected: 0,
+      show_images_popup: false,
+      images_scroll: 0,
+      images_selected: 0,
+      image_viewer: None,
       show_toc_popup: false,
       toc_scroll: 0,
       toc_selected: 0,
@@ -197,11 +219,28 @@ impl App {
       image_disk_cache: DiskImageCache::new(image_cache_dir),
       image_pending: HashSet::new(),
       image_failed: HashSet::new(),
+      image_errors: HashMap::new(),
       image_semaphore: Arc::new(Semaphore::new(image_fetch_concurrency)),
       entry_render_cache: entry_view::EntryRenderCache::default(),
       show_images,
       compact_mode,
+      animation_epoch: Instant::now(),
+      animation_frozen_at: None,
+      next_animation_frame: None,
     }
+  }
+
+  /// Whether any popup that can be drawn over the entry view is open.
+  /// (The loading and error popups only render in the feed list view.)
+  fn entry_overlay_visible(&self) -> bool {
+    self.show_help_popup
+      || self.show_links_popup
+      || self.show_images_popup
+      || self.show_toc_popup
+      || self.show_confirm_popup
+      || self.show_confirm_delete_popup
+      || self.show_add_feed_popup
+      || self.show_save_popup
   }
 
   pub fn should_exit(&self) -> bool {
@@ -301,12 +340,23 @@ impl App {
         self.image_cache.insert(url, image);
       }
 
+      FeedUpdate::ViewerRaster { request, image } => {
+        self.handle_viewer_raster(request, image);
+      }
+
       FeedUpdate::ImageError { url, error } => {
         self.image_pending.remove(&url);
+        self.image_errors.insert(url.clone(), error.clone());
         // Report each failing image once; slow or flaky links are normal and
         // should not re-trigger the error popup on every scroll.
         if self.image_failed.insert(url.clone()) {
-          self.push_error("Image", format!("{}: {}", url, error));
+          // Inline data: URLs can be many kilobytes; show only their start.
+          let shown = if url.starts_with("data:") && url.chars().count() > 60 {
+            format!("{}…", url.chars().take(60).collect::<String>())
+          } else {
+            url
+          };
+          self.push_error("Image", format!("{}: {}", shown, error));
         }
       }
     }
@@ -398,6 +448,7 @@ impl App {
 
   pub fn render(&mut self, frame: &mut Frame) {
     let area = frame.area();
+    self.next_animation_frame = None;
 
     match self.state {
       AppState::ViewingEntry => {
@@ -405,8 +456,20 @@ impl App {
         // because it's short" from "nothing was drawn this frame" (e.g. a
         // stale index after a background refresh) — only the former should
         // ever trigger bottom-detection's mark-as-read.
+        if self.image_viewer.is_some() {
+          self.render_image_viewer(frame, area);
+          return;
+        }
         let mut max_scroll = 0usize;
         let mut rendered = false;
+        let overlay = self.entry_overlay_visible();
+        let now = self.animation_epoch.elapsed();
+        let animation_elapsed = if overlay {
+          *self.animation_frozen_at.get_or_insert(now)
+        } else {
+          self.animation_frozen_at = None;
+          now
+        };
         if let Some(real_idx) = self.input.current_entry_relative_index {
           if let Some(display_feed) = self.display_feeds.get(self.feed_index) {
             if let Some(entry) = display_feed.entries(&self.feeds).get(real_idx) {
@@ -427,9 +490,17 @@ impl App {
                   image_pending: &self.image_pending,
                   render_cache: &mut self.entry_render_cache,
                   show_images: self.show_images,
+                  animate_images: self.ui_config.animate_images,
+                  animation_elapsed,
                 },
               );
               rendered = true;
+              if !overlay {
+                self.next_animation_frame = self
+                  .entry_render_cache
+                  .next_frame_in()
+                  .map(|wait| Instant::now() + wait);
+              }
             }
           }
         }
@@ -501,6 +572,19 @@ impl App {
       }
     }
 
+    if self.show_images_popup {
+      let items = self.image_list_items();
+      images_view::render_images_popup(
+        frame,
+        area,
+        &items,
+        &mut self.images_selected,
+        &mut self.images_scroll,
+        self.ui_config.show_scrollbar,
+        &self.theme,
+      );
+    }
+
     if self.show_toc_popup {
       toc_view::render_toc_popup(
         frame,
@@ -538,6 +622,11 @@ impl App {
 
   pub fn handle_key(&mut self, key: KeyEvent) {
     self.dirty = true;
+    // The viewer covers the whole screen, so it takes every key.
+    if self.image_viewer.is_some() {
+      self.handle_image_viewer_key(key);
+      return;
+    }
     if self.show_help_popup {
       match key.code {
         KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter => {
@@ -634,6 +723,11 @@ impl App {
         }
         _ => return,
       }
+    }
+
+    if self.show_images_popup {
+      self.handle_images_popup_key(key);
+      return;
     }
 
     if self.show_toc_popup {
@@ -853,6 +947,14 @@ impl App {
           self.show_links_popup = !self.show_links_popup;
           self.links_scroll = 0;
           self.links_selected = 0;
+        }
+      }
+      KeyCode::Char('z') => self.open_image_viewer(None),
+      KeyCode::Char('Z') => {
+        if self.state == AppState::ViewingEntry {
+          self.show_images_popup = !self.show_images_popup;
+          self.images_scroll = 0;
+          self.images_selected = 0;
         }
       }
       KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -1189,6 +1291,97 @@ mod tests {
     app.handle_key(KeyEvent::from(KeyCode::Enter)); // ViewingEntry
     assert_eq!(app.state, AppState::ViewingEntry);
     assert!(!app.feeds[0].entries[0].read);
+  }
+
+  /// App viewing an entry with two images, both already decoded (so no
+  /// fetch is spawned), rendered once so the entry's image list is known.
+  fn app_viewing_entry_with_images() -> (App, ratatui::Terminal<ratatui::backend::TestBackend>) {
+    use crate::image_cache::DecodedImage;
+    let mut entry = make_entry("Post 1", None, false);
+    entry.text = "intro\n\n![diagram](https://e.com/a.svg)\n\n![](https://e.com/b.png)".into();
+    let mut app = make_app_with_feeds(vec![make_feed("http://a.com", "Feed A", vec![entry])]);
+    for url in ["https://e.com/a.svg", "https://e.com/b.png"] {
+      app.image_cache.insert(
+        url.to_string(),
+        DecodedImage::Still(image::DynamicImage::new_rgba8(40, 20)),
+      );
+    }
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(app.state, AppState::ViewingEntry);
+    let backend = ratatui::backend::TestBackend::new(80, 24);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    (app, terminal)
+  }
+
+  #[test]
+  fn test_image_viewer_open_cycle_and_close() {
+    let (mut app, mut terminal) = app_viewing_entry_with_images();
+    app.handle_key(KeyEvent::from(KeyCode::Char('z')));
+    assert_eq!(app.image_viewer.as_ref().map(|v| v.index), Some(0));
+    terminal.draw(|f| app.render(f)).unwrap();
+    let screen: String = terminal
+      .backend()
+      .buffer()
+      .content
+      .iter()
+      .map(|c| c.symbol())
+      .collect();
+    assert!(screen.contains("Image 1/2"), "{screen}");
+
+    app.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert_eq!(app.image_viewer.as_ref().map(|v| v.index), Some(1));
+    app.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert_eq!(app.image_viewer.as_ref().map(|v| v.index), Some(0));
+    app.handle_key(KeyEvent::from(KeyCode::Char('+')));
+    assert_eq!(app.image_viewer.as_ref().map(|v| v.zoom()), Some(1.5));
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    // `q` closes the viewer instead of quitting.
+    app.handle_key(KeyEvent::from(KeyCode::Char('q')));
+    assert!(app.image_viewer.is_none());
+    assert!(!app.should_exit());
+    assert_eq!(app.state, AppState::ViewingEntry);
+  }
+
+  #[test]
+  fn test_images_popup_lists_and_opens_viewer() {
+    let (mut app, mut terminal) = app_viewing_entry_with_images();
+    app.handle_key(KeyEvent::from(KeyCode::Char('Z')));
+    assert!(app.show_images_popup);
+    let items = app.image_list_items();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].label, "diagram");
+    assert_eq!(items[1].label, "b.png");
+    assert_eq!(items[1].status, "40x20");
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('z')));
+    assert!(!app.show_images_popup);
+    assert_eq!(app.image_viewer.as_ref().map(|v| v.index), Some(1));
+
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    assert!(app.image_viewer.is_none());
+    app.handle_key(KeyEvent::from(KeyCode::Char('Z')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('Z')));
+    assert!(!app.show_images_popup);
+  }
+
+  #[test]
+  fn test_leaving_entry_closes_image_viewer() {
+    let (mut app, _terminal) = app_viewing_entry_with_images();
+    app.handle_key(KeyEvent::from(KeyCode::Char('z')));
+    assert!(app.image_viewer.is_some());
+    app.image_viewer = None;
+    app.handle_key(KeyEvent::from(KeyCode::Char('Z')));
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    app.open_image_viewer(Some(1));
+    app.handle_back();
+    assert!(app.image_viewer.is_none());
+    assert!(!app.show_images_popup);
+    assert_eq!(app.state, AppState::BrowsingEntries);
   }
 
   #[test]

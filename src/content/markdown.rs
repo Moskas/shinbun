@@ -160,11 +160,18 @@ pub fn wrap_line(line: Line<'static>, width: u16) -> Vec<Line<'static>> {
     .collect()
 }
 
-/// All `https?://` image URLs referenced by `![alt](url)` in a Markdown string.
+/// Whether an image source can be fetched or decoded for inline display:
+/// http(s) URLs and inline `data:image/...` URLs.
+pub fn is_renderable_image_src(src: &str) -> bool {
+  src.starts_with("http") || src.starts_with("data:image/")
+}
+
+/// All renderable image sources (http(s) and `data:image/` URLs) referenced by
+/// `![alt](url)` in a Markdown string.
 pub fn extract_image_urls(md: &str) -> Vec<String> {
   Parser::new_ext(md, md_options())
     .filter_map(|ev| match ev {
-      Event::Start(Tag::Image { dest_url, .. }) if dest_url.starts_with("http") => {
+      Event::Start(Tag::Image { dest_url, .. }) if is_renderable_image_src(&dest_url) => {
         Some(dest_url.into_string())
       }
       _ => None,
@@ -362,7 +369,7 @@ impl Renderer<'_> {
       TagEnd::Link => self.end_link(),
       TagEnd::Image => {
         if let Some((src, alt)) = self.image.take() {
-          if src.starts_with("http") {
+          if is_renderable_image_src(&src) {
             self.gap();
             self.end_text_block();
             self.blocks.push(MdBlock::Image { src, alt });
@@ -1030,6 +1037,18 @@ mod tests {
     let blocks = render("![local](./pic.png)", 80);
     assert_eq!(blocks.len(), 1);
     assert!(text_of(&blocks).contains("[image: local]"));
+  }
+
+  #[test]
+  fn data_image_urls_become_image_blocks() {
+    let src = "data:image/svg+xml;base64,PHN2Zy8+";
+    let blocks = render(&format!("![fig]({})", src), 80);
+    assert!(blocks
+      .iter()
+      .any(|b| matches!(b, MdBlock::Image { src: s, alt } if s == src && alt == "fig")));
+    assert_eq!(extract_image_urls(&format!("![fig]({})", src)), vec![src]);
+    // Non-image data: URLs stay placeholders.
+    assert!(extract_image_urls("![x](data:text/plain,hi)").is_empty());
   }
 
   #[test]

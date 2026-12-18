@@ -25,6 +25,9 @@ pulldown-cmark = { version = "0.13.4", default-features = false, features = ["si
 scraper = "0.27.0"
 ego-tree = "0.11.0"
 unicode-width = "0.2"
+resvg = "0.51.0"
+base64 = "0.22"
+percent-encoding = "2"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = { version = "3.6.1", features = ["wayland-data-control"] }

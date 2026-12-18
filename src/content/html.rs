@@ -65,7 +65,9 @@ impl Walker {
 
   fn element(&mut self, node: NodeRef<Node>, el: &Element, ctx: Ctx) {
     match el.name() {
-      "script" | "style" | "head" | "title" | "noscript" | "template" | "svg" | "math" => {}
+      "script" | "style" | "head" | "title" | "noscript" | "template" | "math" => {}
+
+      "svg" => self.inline_svg(node, el),
 
       "p" | "div" | "section" | "article" | "main" | "aside" | "header" | "footer" | "nav"
       | "figure" | "figcaption" | "details" | "summary" | "dl" | "dt" | "dd" | "address" => {
@@ -174,11 +176,22 @@ impl Walker {
       }
 
       "img" => {
-        let src = ["src", "data-src", "data-lazy-src"]
-          .iter()
-          .find_map(|a| el.attr(a).filter(|v| !v.trim().is_empty()))
-          .or_else(|| el.attr("srcset").and_then(first_srcset_url));
-        if let Some(url) = self.resolve(src) {
+        // Lazy-loading pages put a tiny data: placeholder in `src` and the
+        // real image in `data-src`/`srcset`; prefer those over a data: src.
+        let attr = |a: &str| el.attr(a).map(str::trim).filter(|v| !v.is_empty());
+        let src = attr("src");
+        let src = src
+          .filter(|s| !s.starts_with("data:"))
+          .or_else(|| attr("data-src"))
+          .or_else(|| attr("data-lazy-src"))
+          .or_else(|| attr("srcset").and_then(first_srcset_url))
+          .or(src);
+        // 1x1 tracking pixels and spacers.
+        let tiny = |a: &str| attr(a).and_then(css_px).is_some_and(|v| v <= 1.0);
+        if tiny("width") && tiny("height") {
+          return;
+        }
+        if let Some(url) = self.resolve_image(src) {
           let alt = collapse_ws(el.attr("alt").unwrap_or("")).replace(['[', ']'], "");
           self.out.push_str(&format!("![{}]({})", alt, url));
         }
@@ -313,6 +326,12 @@ impl Walker {
       }
 
       "video" | "audio" => {
+        // A poster frame stands in for the video (often a looping "GIF").
+        if let Some(poster) = self.resolve_image(el.attr("poster")) {
+          self
+            .out
+            .push_str(&format!("![{} poster]({}) ", el.name(), poster));
+        }
         let src = el.attr("src").or_else(|| {
           node.children().find_map(|c| match c.value() {
             Node::Element(s) if s.name() == "source" => s.attr("src"),
@@ -420,6 +439,66 @@ impl Walker {
     matches!(url.scheme(), "http" | "https").then(|| url.to_string())
   }
 
+  /// Resolve an image source: like [`Self::resolve`], but also accepts
+  /// `data:image/...` URLs, re-encoded as base64 so the URL carries no
+  /// characters (spaces, parentheses, quotes) that would break Markdown.
+  /// Data URLs too small to be a real image (spacer pixels) are dropped.
+  fn resolve_image(&self, src: Option<&str>) -> Option<String> {
+    let src = src?.trim();
+    if !src.starts_with("data:") {
+      return self.resolve(Some(src));
+    }
+    let (header, _) = src.split_once(',')?;
+    let mime = header["data:".len()..].split(';').next()?.trim();
+    if !mime.starts_with("image/") {
+      return None;
+    }
+    let bytes = crate::image_cache::decode_data_url(src).ok()?;
+    (bytes.len() >= MIN_DATA_IMAGE_BYTES).then(|| data_image_url(mime, &bytes))
+  }
+
+  /// Inline `<svg>` markup becomes an image backed by a data: URL, so the
+  /// entry view rasterizes it like any other SVG. Icons (aria-hidden or
+  /// icon-sized) are dropped: each image takes many rows on screen.
+  fn inline_svg(&mut self, node: NodeRef<Node>, el: &Element) {
+    if el.attr("aria-hidden") == Some("true") {
+      return;
+    }
+    let small = |a: &str| el.attr(a).and_then(css_px).is_some_and(|v| v <= 32.0);
+    if small("width") && small("height") {
+      return;
+    }
+    let Some(svg_el) = scraper::ElementRef::wrap(node) else {
+      return;
+    };
+    // HTML serialization: the namespace is implicit in HTML but required by
+    // standalone SVG, and `&nbsp;` is not an XML entity.
+    let mut svg = svg_el.html().replace("&nbsp;", "&#160;");
+    if !svg_el.value().attrs().any(|(name, _)| name == "xmlns") {
+      svg = svg.replacen("<svg", r#"<svg xmlns="http://www.w3.org/2000/svg""#, 1);
+    }
+    if svg.contains("xlink:") && !svg.contains("xmlns:xlink") {
+      svg = svg.replacen(
+        "<svg",
+        r#"<svg xmlns:xlink="http://www.w3.org/1999/xlink""#,
+        1,
+      );
+    }
+    let title = svg_el
+      .children()
+      .filter_map(scraper::ElementRef::wrap)
+      .find(|c| c.value().name() == "title")
+      .map(|t| t.text().collect::<String>());
+    let alt = el
+      .attr("aria-label")
+      .map(str::to_string)
+      .or(title)
+      .unwrap_or_default();
+    let alt = collapse_ws(&alt).replace(['[', ']'], "");
+    let url = data_image_url("image/svg+xml", svg.as_bytes());
+    self.out.push_str(&format!("![{}]({})", alt, url));
+  }
+
   /// Ensure the output ends with a blank line (block separator).
   fn blank_line(&mut self) {
     while self.out.ends_with(' ') {
@@ -469,6 +548,33 @@ fn collapse_ws(s: &str) -> String {
 }
 
 /// First URL of a `srcset` attribute (`url [descriptor], url [descriptor]`).
+/// Smallest data: image payload treated as a real image; a 1x1 GIF is
+/// about 43 bytes.
+const MIN_DATA_IMAGE_BYTES: usize = 100;
+
+fn data_image_url(mime: &str, bytes: &[u8]) -> String {
+  use base64::Engine;
+  format!(
+    "data:{};base64,{}",
+    mime,
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+  )
+}
+
+/// Pixel value of a width/height attribute (`16`, `16px`, `1em` at 16px/em),
+/// or `None` for percentages and anything unparseable.
+fn css_px(v: &str) -> Option<f32> {
+  let v = v.trim();
+  let (num, factor) = if let Some(n) = v.strip_suffix("px") {
+    (n, 1.0)
+  } else if let Some(n) = v.strip_suffix("rem").or_else(|| v.strip_suffix("em")) {
+    (n, 16.0)
+  } else {
+    (v, 1.0)
+  };
+  num.trim().parse::<f32>().ok().map(|n| n * factor)
+}
+
 fn first_srcset_url(srcset: &str) -> Option<&str> {
   srcset
     .split(',')
@@ -575,6 +681,126 @@ mod tests {
       r#"<img srcset="https://cdn.example.com/i-480.jpg 480w, https://cdn.example.com/i-800.jpg 800w">"#,
     );
     assert_eq!(out, "![](https://cdn.example.com/i-480.jpg)");
+  }
+
+  /// A data: URL payload big enough to count as a real image.
+  fn big_data_gif() -> String {
+    use base64::Engine;
+    let payload = base64::engine::general_purpose::STANDARD.encode([7u8; 200]);
+    format!("data:image/gif;base64,{}", payload)
+  }
+
+  /// Decoded SVG markup from the first `![..](data:image/svg+xml;base64,..)`.
+  fn embedded_svg(md: &str) -> String {
+    let start = md
+      .find("(data:image/svg+xml;base64,")
+      .expect("svg data url")
+      + 1;
+    let end = start + md[start..].find(')').unwrap();
+    String::from_utf8(crate::image_cache::decode_data_url(&md[start..end]).unwrap()).unwrap()
+  }
+
+  #[test]
+  fn lazy_src_beats_data_placeholder() {
+    let out = md(
+      r#"<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="https://cdn.example.com/real.gif" alt="x">"#,
+    );
+    assert_eq!(out, "![x](https://cdn.example.com/real.gif)");
+  }
+
+  #[test]
+  fn data_image_src_is_kept_and_spacers_dropped() {
+    let url = big_data_gif();
+    let out = md(&format!(r#"<img src="{}" alt="anim">"#, url));
+    assert_eq!(out, format!("![anim]({})", url));
+    // Tiny payloads and 1x1 images are spacers, not content.
+    assert_eq!(
+      md(r#"<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">"#),
+      ""
+    );
+    assert_eq!(
+      md(r#"<img src="https://t.example.com/p.gif" width="1" height="1">"#),
+      ""
+    );
+    // Non-image data: URLs are never images.
+    assert_eq!(md(r#"<img src="data:text/html;base64,PGI+aGk8L2I+">"#), "");
+  }
+
+  #[test]
+  fn percent_encoded_data_svg_is_reencoded_as_base64() {
+    let svg = "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='red'/%3E%3C/svg%3E";
+    let out = md(&format!(
+      r#"<img src="data:image/svg+xml,{}" alt="s">"#,
+      svg
+    ));
+    assert!(
+      out.starts_with("![s](data:image/svg+xml;base64,"),
+      "{}",
+      out
+    );
+    assert!(embedded_svg(&out).contains("<rect"));
+  }
+
+  #[test]
+  fn inline_svg_becomes_data_image() {
+    let out = md(
+      r#"<p>before</p><svg viewBox="0 0 200 100" aria-label="A chart"><title>ignored</title><text x="1" y="2">a&nbsp;b</text></svg><p>after</p>"#,
+    );
+    assert!(
+      out.contains("![A chart](data:image/svg+xml;base64,"),
+      "{}",
+      out
+    );
+    let svg = embedded_svg(&out);
+    assert!(
+      svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg""#),
+      "{}",
+      svg
+    );
+    assert!(svg.contains("viewBox=\"0 0 200 100\""), "{}", svg);
+    assert!(svg.contains("a&#160;b"), "{}", svg);
+    assert!(!svg.contains("&nbsp;"), "{}", svg);
+  }
+
+  #[test]
+  fn inline_svg_alt_falls_back_to_title() {
+    let out = md(r#"<svg viewBox="0 0 200 100"><title>Fig 1</title></svg>"#);
+    assert!(
+      out.starts_with("![Fig 1](data:image/svg+xml;base64,"),
+      "{}",
+      out
+    );
+  }
+
+  #[test]
+  fn inline_svg_icons_are_skipped() {
+    assert_eq!(
+      md(r#"<svg width="16" height="16"><path d="M0 0"/></svg>"#),
+      ""
+    );
+    assert_eq!(
+      md(r#"<svg width="1em" height="1em"><path d="M0 0"/></svg>"#),
+      ""
+    );
+    assert_eq!(
+      md(r#"<svg aria-hidden="true" viewBox="0 0 500 500"></svg>"#),
+      ""
+    );
+  }
+
+  #[test]
+  fn video_poster_becomes_image() {
+    let out = md(r#"<video poster="https://e.com/p.jpg" src="https://e.com/v.mp4" loop></video>"#);
+    assert!(
+      out.contains("![video poster](https://e.com/p.jpg)"),
+      "{}",
+      out
+    );
+    assert!(
+      out.contains("[video attachment](https://e.com/v.mp4)"),
+      "{}",
+      out
+    );
   }
 
   #[test]

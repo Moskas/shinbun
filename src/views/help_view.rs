@@ -117,6 +117,14 @@ fn build_help_content(theme: &Theme) -> Vec<Line<'static>> {
       description: "Show article links",
     },
     Keybind {
+      key: "z",
+      description: "View image full screen (n/p, +/-, hjkl, 0)",
+    },
+    Keybind {
+      key: "Z",
+      description: "Show entry images (open, view, yank)",
+    },
+    Keybind {
       key: "t",
       description: "Toggle table of contents (entry view)",
     },

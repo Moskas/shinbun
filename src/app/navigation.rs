@@ -248,6 +248,10 @@ impl App {
         self.show_links_popup = false;
         self.links_scroll = 0;
         self.links_selected = 0;
+        self.show_images_popup = false;
+        self.images_scroll = 0;
+        self.images_selected = 0;
+        self.image_viewer = None;
         self.show_toc_popup = false;
         self.toc_scroll = 0;
         self.toc_selected = 0;

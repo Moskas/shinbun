@@ -1,5 +1,5 @@
 use crate::feeds::{Feed, FeedEntry};
-use image::DynamicImage;
+use crate::image_cache::DecodedImage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppState {
@@ -72,7 +72,12 @@ pub enum FeedUpdate {
   /// A background image fetch completed successfully
   ImageReady {
     url: String,
-    image: DynamicImage,
+    image: DecodedImage,
+  },
+  /// A sharp SVG re-rasterization for the image viewer finished
+  ViewerRaster {
+    request: super::image_viewer::SharpRequest,
+    image: image::DynamicImage,
   },
   /// A background image fetch failed
   ImageError {

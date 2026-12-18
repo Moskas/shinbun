@@ -2,7 +2,7 @@ use super::types::{AppState, DisplayFeed, FeedUpdate, ListPane};
 use super::App;
 use crate::config::{parse_refresh_interval, write_feeds, Feed as FeedConfig};
 use crate::feeds;
-use crate::image_cache::{decode_image, DiskImageCache};
+use crate::image_cache::{decode_data_url, decode_image, DecodedImage, DiskImageCache};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::process::Command;
 use std::sync::Arc;
@@ -170,8 +170,17 @@ impl App {
     let Some(entry) = df.entries(&self.feeds).get(real_idx) else {
       return;
     };
-    let referer = entry.links.first().cloned();
     let urls = crate::content::markdown::extract_image_urls(&entry.text);
+    self.queue_image_urls(urls);
+  }
+
+  /// Queue background fetches for `urls` (images of the current entry),
+  /// skipping cached, in-flight and previously failed ones.
+  pub(super) fn queue_image_urls(&mut self, urls: Vec<String>) {
+    let referer = self.input.current_entry_relative_index.and_then(|idx| {
+      let df = self.display_feeds.get(self.feed_index)?;
+      df.entries(&self.feeds).get(idx)?.links.first().cloned()
+    });
     for url in urls {
       if self.image_cache.contains_key(&url)
         || self.image_failed.contains(&url)
@@ -551,11 +560,18 @@ async fn fetch_and_decode(
   disk: DiskImageCache,
   url: String,
   referer: Option<String>,
-) -> Result<image::DynamicImage, String> {
+) -> Result<DecodedImage, String> {
   let _permit = semaphore
     .acquire()
     .await
     .map_err(|e| format!("Image queue closed: {}", e))?;
+
+  // Inline data: URLs carry their own bytes: no download, no disk cache.
+  if url.starts_with("data:") {
+    return tokio::task::spawn_blocking(move || decode_image(&decode_data_url(&url)?))
+      .await
+      .map_err(|e| format!("Image decode task panicked: {}", e))?;
+  }
 
   // Prefer cached bytes; download only on a miss. Disk reads/writes are
   // blocking I/O, so run them off the async runtime like the decode step.
@@ -602,6 +618,7 @@ async fn fetch_image_bytes(url: &str, referer: Option<String>) -> Result<Vec<u8>
   req
     .send()
     .await
+    .and_then(|resp| resp.error_for_status())
     .map_err(|e| e.to_string())?
     .bytes()
     .await
