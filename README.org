@@ -11,7 +11,9 @@ shinbun (新聞) is a terminal-based RSS/Atom feed reader written in Rust, using
 - RSS and Atom feed support
 - Local SQLite cache for offline reading and persistent read state
 - Tag-based feed organization with a dedicated tags pane
-- Query feeds that aggregate entries across multiple feeds by tag
+- Query feeds that aggregate entries by tag, state, age and title, from the config or typed live
+- Favourites, kept even after their feed is removed
+- Marking several entries to delete, favourite or mark read at once, with undo for deletes
 - Read/unread tracking with per-entry and per-feed bulk marking
 - Hide/show read entries
 - Fuzzy search across feeds and entries
@@ -84,9 +86,30 @@ query = "tags:tech"
 [[queries]]
 name = "All"
 query = "*"
+
+[[queries]]
+name = "Fresh blogs"
+query = "+blog -emacs +unread @2-weeks-ago"
 #+end_src
 
-Query feeds aggregate entries from all feeds whose tags match the query. Use =tags:tag1,tag2= to match specific tags, or =*= to match everything.
+*** Query syntax
+
+The same syntax works in =[[queries]]= and in the query prompt (=s=). Terms are separated by spaces and an entry must match all of them.
+
+| Term                      | Matches                                                        |
+|---------------------------+----------------------------------------------------------------|
+| =+tag= / =-tag=           | Entries of feeds that have / do not have the tag               |
+| =+unread= / =-unread=     | Unread / read entries                                          |
+| =+starred= / =-starred=   | Favourites / everything else                                   |
+| =@2-weeks-ago= or =@2w=   | Entries published since then                                   |
+| =word= / =!word=          | Entries whose title contains / does not contain the word       |
+| =*=                       | Everything                                                     |
+| =tags:tag1,tag2=          | Entries of feeds with any of the tags; must be the whole query |
+
+- Ages take =hours=, =days=, =weeks=, =months= (30 days) or =years=, or their first letter. Entries without a date never match an age.
+- Tags and words are case-insensitive.
+- Queries typed in the prompt are not saved. An open query is offered for editing when the prompt is opened again.
+- Hiding read entries (=u=) also applies to query results, except for favourites (=+starred=) and =-unread=, which always show read entries. =+unread= follows it even when combined with =+starred=.
 
 ** Theme
 
@@ -114,6 +137,7 @@ highlight_fg = "yellow"
 # Entry list columns
 date = "cyan"
 source = "yellow"
+starred = "yellow"            # favourite marker
 
 # Search bar
 search_prompt = "yellow"
@@ -176,24 +200,42 @@ A complete example Solarized Dark theme is available in [[./examples/solarized_d
 | =/=                           | Fuzzy search               |
 | =Tab= / =Ctrl+n=              | Next search match          |
 | =Shift+Tab= / =Ctrl+p=        | Previous search match      |
+| =Ctrl+d= / =PageDown=         | Half page down             |
+| =Ctrl+u= / =PageUp=           | Half page up               |
+| =J= / =K=                     | Next / previous entry (entry view) |
 | =t=                           | Toggle feeds / tags pane   |
+| =s=                           | Query prompt (lists)       |
+| =F=                           | Show favourites (feed / tag list) |
+| =a=                           | Add new feed               |
+| =E=                           | Edit selected feed         |
 | =r=                           | Refresh selected feed      |
 | =R=                           | Refresh all feeds          |
+| =Space=                       | Mark entry for a bulk action |
+| =V=                           | Mark / unmark all entries  |
+| =Esc=                         | Clear marks                |
 | =m=                           | Toggle read / unread       |
+| =f=                           | Toggle favourite           |
 | =A=                           | Mark feed as read          |
+| =D=                           | Delete entry (with confirm) |
+| =Ctrl+z=                      | Undo last delete (lists)   |
 | =u=                           | Toggle hide read entries   |
 | =o=                           | Open entry in browser      |
 | =L=                           | Show article links         |
 | =z=                           | View image full screen (=n=/=p=, =+=/=-=, =hjkl=, =0=) |
 | =Z=                           | Show entry images          |
-| =s=                           | Save entry to markdown file |
+| =s=                           | Save entry to markdown file (entry view) |
+| =y=                           | Yank link to clipboard     |
 | =p=                           | Play media attachment      |
 | =e=                           | Show feed errors           |
+| =i=                           | Toggle image rendering     |
+| =c=                           | Toggle compact mode        |
 | =?=                           | Toggle help                |
 | =q=                           | Quit                       |
+
+=m=, =f= and =D= act on the marked entries, or on the selected one when none are marked. Deletes can be undone until shinbun is closed.
 
 Press =?= inside the application to see the full keybinding reference.
 
 * Data Storage
 
-Feed data and read state are cached in a SQLite database at =shinbun/cache.db= inside the config directory. Entries that age out of a feed's remote source are preserved locally so history and read state are not lost. Feeds removed from =feeds.toml= are pruned from the cache on the next launch.
+Feed data and read state are cached in a SQLite database at =shinbun/cache.db= inside the config directory. Entries that age out of a feed's remote source are preserved locally so history and read state are not lost. Feeds removed from =feeds.toml= are pruned from the cache on the next launch, except for their favourites, which stay available in the favourites view.

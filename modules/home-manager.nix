@@ -200,7 +200,7 @@ in
           ui.animate_images = true;
           ui.theme.border = "#ff0000";
           queries = [
-            { name = "Unread"; query = "*"; }
+            { name = "Unread"; query = "+unread"; }
           ];
         }
       '';

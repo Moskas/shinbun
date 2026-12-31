@@ -50,6 +50,18 @@ fn build_help_content(theme: &Theme) -> Vec<Line<'static>> {
       description: "Go to bottom",
     },
     Keybind {
+      key: "Ctrl+d / PageDown",
+      description: "Half page down",
+    },
+    Keybind {
+      key: "Ctrl+u / PageUp",
+      description: "Half page up",
+    },
+    Keybind {
+      key: "J / K",
+      description: "Next / previous entry (entry view)",
+    },
+    Keybind {
       key: "/",
       description: "Fuzzy search",
     },
@@ -64,6 +76,14 @@ fn build_help_content(theme: &Theme) -> Vec<Line<'static>> {
     Keybind {
       key: "t",
       description: "Toggle feeds/tags view",
+    },
+    Keybind {
+      key: "s",
+      description: "Query, e.g. +blog -emacs @1w (lists)",
+    },
+    Keybind {
+      key: "F",
+      description: "Show favourites (feeds/tags view)",
     },
   ];
   for bind in &nav_binds {
@@ -93,8 +113,24 @@ fn build_help_content(theme: &Theme) -> Vec<Line<'static>> {
       description: "Refresh all feeds",
     },
     Keybind {
+      key: "Space",
+      description: "Mark entry for m, f and D",
+    },
+    Keybind {
+      key: "V",
+      description: "Mark / unmark all entries",
+    },
+    Keybind {
+      key: "Esc",
+      description: "Clear marks",
+    },
+    Keybind {
       key: "m",
       description: "Toggle read / unread",
+    },
+    Keybind {
+      key: "f",
+      description: "Toggle favourite",
     },
     Keybind {
       key: "A",
@@ -103,6 +139,10 @@ fn build_help_content(theme: &Theme) -> Vec<Line<'static>> {
     Keybind {
       key: "D",
       description: "Delete entry (with confirm)",
+    },
+    Keybind {
+      key: "Ctrl+z",
+      description: "Undo last delete (lists)",
     },
     Keybind {
       key: "u",
@@ -130,7 +170,7 @@ fn build_help_content(theme: &Theme) -> Vec<Line<'static>> {
     },
     Keybind {
       key: "s",
-      description: "Save entry to markdown file",
+      description: "Save entry to markdown file (entry view)",
     },
     Keybind {
       key: "y",

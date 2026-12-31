@@ -61,7 +61,7 @@ enum Commands {
     #[arg(short, long)]
     quiet: bool,
   },
-  /// Remove cached feeds that are no longer listed in feeds.toml
+  /// Remove cached feeds that are no longer listed in feeds.toml (favourites are kept)
   Clean {
     /// Show what would be removed without modifying the cache
     #[arg(long)]
@@ -257,11 +257,8 @@ fn run_app(
     }
 
     let popup_showing = app.loading_state.should_show_popup()
-      || app.show_help_popup
-      || app.show_links_popup
-      || app.show_images_popup
-      || app.image_viewer.is_some()
-      || app.show_toc_popup;
+      || app.entry_overlay_visible()
+      || app.image_viewer.is_some();
 
     // Only render when:
     //   - state changed (keypress, feed update, resize)

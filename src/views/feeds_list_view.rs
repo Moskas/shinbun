@@ -1,8 +1,8 @@
 use crate::app::{
-  AddFeedField, AddFeedForm, AppState, DisplayFeed, FeedError, ListPane, LoadingState,
+  AddFeedField, AddFeedForm, AppState, DisplayFeed, FeedError, InputState, ListPane, LoadingState,
   SaveEntryForm, TextInput,
 };
-use crate::feeds::{Feed, FeedEntry};
+use crate::feeds::{EntryKey, Feed, FeedEntry};
 use crate::theme::Theme;
 use ratatui::{
   prelude::*,
@@ -12,6 +12,7 @@ use ratatui::{
     ScrollbarState, StatefulWidget, Table, TableState, Wrap,
   },
 };
+use std::collections::HashSet;
 
 // ─── String helpers ───────────────────────────────────────────────────────────
 
@@ -92,11 +93,25 @@ fn feed_row(feed: &DisplayFeed, raw_feeds: &[Feed], theme: &Theme) -> (Row<'stat
   (row, width)
 }
 
+/// Entry title with its favourite and mark indicators in front.
+fn entry_title(entry: &FeedEntry, marked: bool, theme: &Theme) -> Line<'static> {
+  let mut spans = Vec::new();
+  if marked {
+    spans.push(Span::styled("● ", Style::default().fg(theme.highlight_fg)));
+  }
+  if entry.starred {
+    spans.push(Span::styled("★ ", Style::default().fg(theme.starred)));
+  }
+  spans.push(Span::raw(entry.title.clone()));
+  Line::from(spans)
+}
+
 /// Build a Table Row for an entry.
 /// `source_col_width` is the effective (already-capped) column width for the
 /// feed-source column; it is only used when `is_query` is true.
 fn entry_row(
   entry: &FeedEntry,
+  marked: bool,
   is_query: bool,
   source_col_width: u16,
   theme: &Theme,
@@ -127,12 +142,12 @@ fn entry_row(
     Row::new(vec![
       Cell::from(date.clone()).style(date_style),
       Cell::from(Text::from(source).alignment(Alignment::Left)).style(source_style),
-      Cell::from(entry.title.clone()).style(title_style),
+      Cell::from(entry_title(entry, marked, theme)).style(title_style),
     ])
   } else {
     Row::new(vec![
       Cell::from(date.clone()).style(date_style),
-      Cell::from(entry.title.clone()).style(title_style),
+      Cell::from(entry_title(entry, marked, theme)).style(title_style),
     ])
   }
 }
@@ -142,6 +157,7 @@ fn entry_row(
 /// feed-source column; it is only used when `is_query` is true.
 fn entry_row_with_style(
   entry: &FeedEntry,
+  marked: bool,
   is_query: bool,
   fg_color: Option<Color>,
   source_col_width: u16,
@@ -179,12 +195,12 @@ fn entry_row_with_style(
     Row::new(vec![
       Cell::from(date.clone()).style(date_style),
       Cell::from(Text::from(source).alignment(Alignment::Left)).style(source_style),
-      Cell::from(entry.title.clone()).style(title_style),
+      Cell::from(entry_title(entry, marked, theme)).style(title_style),
     ])
   } else {
     Row::new(vec![
       Cell::from(date.clone()).style(date_style),
-      Cell::from(entry.title.clone()).style(title_style),
+      Cell::from(entry_title(entry, marked, theme)).style(title_style),
     ])
   }
 }
@@ -217,6 +233,9 @@ pub struct FeedsViewState<'a> {
   pub search_cursor: usize,
   pub search_matches: &'a [usize],
   pub search_match_cursor: usize,
+  /// Input state of the query prompt, when it is open.
+  pub query_prompt: Option<&'a InputState>,
+  pub marked_entries: &'a HashSet<EntryKey>,
   pub theme: &'a Theme,
 }
 
@@ -256,9 +275,13 @@ pub fn render(frame: &mut Frame, area: Rect, s: &mut FeedsViewState) {
           let entries = feed.entries(s.raw_feeds);
           let total = entries.len();
           let unread = entries.iter().filter(|e| !e.read).count();
+          let marked = match s.marked_entries.len() {
+            0 => String::new(),
+            n => format!(", {} marked", n),
+          };
           format!(
-            " Shinbun - Articles in feed '{}' ({} unread, {} total) ",
-            feed_title, unread, total
+            " Shinbun - Articles in feed '{}' ({} unread, {} total{}) ",
+            feed_title, unread, total, marked
           )
         } else {
           " Shinbun - Your feeds ".to_string()
@@ -293,8 +316,8 @@ pub fn render(frame: &mut Frame, area: Rect, s: &mut FeedsViewState) {
   let inner_area = outer_block.inner(area);
   outer_block.render(area, frame.buffer_mut());
 
-  // If search is active, reserve a line at the bottom for the search bar
-  let (main_area, search_area) = if s.search_active {
+  // Reserve a line at the bottom for the search bar or query prompt
+  let (main_area, search_area) = if s.search_active || s.query_prompt.is_some() {
     let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner_area);
     (chunks[0], Some(chunks[1]))
   } else {
@@ -318,6 +341,7 @@ pub fn render(frame: &mut Frame, area: Rect, s: &mut FeedsViewState) {
         s.search_active,
         s.search_query,
         s.search_matches,
+        s.marked_entries,
         theme,
       );
     }
@@ -339,15 +363,19 @@ pub fn render(frame: &mut Frame, area: Rect, s: &mut FeedsViewState) {
   }
 
   if let Some(search_rect) = search_area {
-    render_search_bar(
-      frame,
-      search_rect,
-      s.search_query,
-      s.search_cursor,
-      s.search_matches,
-      s.search_match_cursor,
-      theme,
-    );
+    if let Some(input) = s.query_prompt {
+      render_query_prompt(frame, search_rect, input, theme);
+    } else {
+      render_search_bar(
+        frame,
+        search_rect,
+        s.search_query,
+        s.search_cursor,
+        s.search_matches,
+        s.search_match_cursor,
+        theme,
+      );
+    }
   }
 
   if s.show_error_popup {
@@ -381,6 +409,7 @@ fn render_main_pane(
   search_active: bool,
   search_query: &str,
   search_matches: &[usize],
+  marked_entries: &HashSet<EntryKey>,
   theme: &Theme,
 ) {
   match app_state {
@@ -448,6 +477,7 @@ fn render_main_pane(
         search_query,
         search_matches,
         area.width,
+        marked_entries,
         theme,
       );
 
@@ -595,22 +625,28 @@ fn build_entry_rows(
   search_query: &str,
   search_matches: &[usize],
   area_width: u16,
+  marked_entries: &HashSet<EntryKey>,
   theme: &Theme,
 ) -> (Vec<Row<'static>>, bool, u16) {
   if let Some(feed) = display_feeds.get(selected_feed_idx) {
     let all_entries = feed.entries(raw_feeds);
 
     // Apply the hide-read filter
-    let entries: Vec<&FeedEntry> = all_entries
+    let entries: Vec<(usize, &FeedEntry)> = all_entries
       .iter()
-      .filter(|e| !hide_read || !e.read)
+      .enumerate()
+      .filter(|(_, e)| !hide_read || !e.read)
       .collect();
 
     if entries.is_empty() {
       return (
         vec![Row::new(vec![
           Cell::from(""),
-          Cell::from("No unread entries"),
+          Cell::from(if hide_read {
+            "No unread entries"
+          } else {
+            "No entries"
+          }),
         ])],
         false,
         0,
@@ -623,7 +659,7 @@ fn build_entry_rows(
     let raw_source_width: u16 = if is_query {
       entries
         .iter()
-        .map(|e| {
+        .map(|(_, e)| {
           e.feed_title
             .as_deref()
             .map(|t| t.chars().count() as u16)
@@ -645,23 +681,35 @@ fn build_entry_rows(
     let rows: Vec<Row> = entries
       .iter()
       .enumerate()
-      .map(|(i, e)| {
+      .map(|(i, &(real_idx, e))| {
+        let marked = !marked_entries.is_empty()
+          && feed
+            .entry_key(raw_feeds, real_idx)
+            .is_some_and(|key| marked_entries.contains(&key));
         if search_active && !search_query.is_empty() && search_matches.contains(&i) {
           if e.read {
             entry_row_with_style(
               e,
+              marked,
               is_query,
               Some(theme.search_match_read),
               source_col_width,
               theme,
             )
           } else {
-            entry_row(e, is_query, source_col_width, theme)
+            entry_row(e, marked, is_query, source_col_width, theme)
           }
         } else if search_active && !search_query.is_empty() {
-          entry_row_with_style(e, is_query, Some(theme.search_dim), source_col_width, theme)
+          entry_row_with_style(
+            e,
+            marked,
+            is_query,
+            Some(theme.search_dim),
+            source_col_width,
+            theme,
+          )
         } else {
-          entry_row(e, is_query, source_col_width, theme)
+          entry_row(e, marked, is_query, source_col_width, theme)
         }
       })
       .collect();
@@ -720,20 +768,57 @@ fn render_search_bar(
     Style::default().fg(theme.search_info)
   };
 
-  let prompt = " / ";
-  let search_line = Line::from(vec![
-    Span::styled(prompt, Style::default().bold().fg(theme.search_prompt)),
-    Span::raw(query.to_string()),
+  render_input_line(
+    frame,
+    area,
+    " / ",
+    query,
+    cursor,
     Span::styled(match_info, match_style),
+    theme,
+  );
+}
+
+fn render_query_prompt(frame: &mut Frame, area: Rect, input: &InputState, theme: &Theme) {
+  let query = &input.query_input;
+  let info = match &input.query_error {
+    Some(error) => Span::styled(
+      format!(" [{}]", error),
+      Style::default().fg(theme.search_no_match),
+    ),
+    None if query.trim().is_empty() => Span::styled(
+      "  +tag -tag +unread +starred @2-weeks-ago word !word",
+      Style::default().fg(theme.search_info),
+    ),
+    None => Span::styled(
+      format!(" [{} matching]", input.query_matches),
+      Style::default().fg(theme.search_info),
+    ),
+  };
+  render_input_line(frame, area, " Query: ", query, query.cursor, info, theme);
+}
+
+/// Draw a one-line text input with a prompt before it and `info` after it.
+fn render_input_line(
+  frame: &mut Frame,
+  area: Rect,
+  prompt: &'static str,
+  value: &str,
+  cursor: usize,
+  info: Span,
+  theme: &Theme,
+) {
+  let line = Line::from(vec![
+    Span::styled(prompt, Style::default().bold().fg(theme.search_prompt)),
+    Span::raw(value.to_string()),
+    info,
   ]);
+  Paragraph::new(line).render(area, frame.buffer_mut());
 
-  let search_bar = Paragraph::new(search_line);
-  search_bar.render(area, frame.buffer_mut());
-
-  // Real terminal cursor, positioned over the query text so it moves with
+  // Real terminal cursor, positioned over the text so it moves with
   // Left/Right/Home/End instead of being glued to the end of the string.
   let cursor_col =
-    unicode_width::UnicodeWidthStr::width(query.chars().take(cursor).collect::<String>().as_str())
+    unicode_width::UnicodeWidthStr::width(value.chars().take(cursor).collect::<String>().as_str())
       as u16;
   frame.set_cursor_position((area.x + prompt.len() as u16 + cursor_col, area.y));
 }
@@ -1141,12 +1226,14 @@ mod tests {
       feed_url: None,
       read,
       scroll_position: 0,
+      starred: false,
     }
   }
 
   fn make_feed(url: &str, title: &str, entries: Vec<FeedEntry>) -> Feed {
     Feed {
       url: url.to_string(),
+      archived: false,
       title: title.to_string(),
       entries,
       tags: None,
@@ -1313,6 +1400,7 @@ mod tests {
       "",
       &[],
       80,
+      &HashSet::new(),
       &test_theme(),
     );
     assert_eq!(rows.len(), 2);
@@ -1342,6 +1430,7 @@ mod tests {
       "",
       &[],
       80,
+      &HashSet::new(),
       &test_theme(),
     );
     assert_eq!(rows.len(), 1); // Only unread entry
@@ -1362,6 +1451,7 @@ mod tests {
       "",
       &[],
       80,
+      &HashSet::new(),
       &test_theme(),
     );
     assert_eq!(rows.len(), 1); // "No entries" placeholder
@@ -1393,6 +1483,7 @@ mod tests {
       "",
       &[],
       80,
+      &HashSet::new(),
       &test_theme(),
     );
     assert_eq!(rows.len(), 1);
@@ -1425,6 +1516,7 @@ mod tests {
       "",
       &[],
       80,
+      &HashSet::new(),
       &test_theme(),
     );
     assert_eq!(rows.len(), 1);
@@ -1455,6 +1547,7 @@ mod tests {
       "",
       &[],
       40,
+      &HashSet::new(),
       &test_theme(),
     );
     assert!(is_query);
@@ -1476,6 +1569,7 @@ mod tests {
       "",
       &[],
       80,
+      &HashSet::new(),
       &test_theme(),
     );
     assert!(rows.is_empty());
@@ -1504,6 +1598,7 @@ mod tests {
       "",
       &[],
       80,
+      &HashSet::new(),
       &test_theme(),
     );
     // When all entries are read and hide_read is on, should show "No entries"

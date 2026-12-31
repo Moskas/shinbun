@@ -1,5 +1,5 @@
-use crate::feeds::{Feed, FeedEntry};
-use rusqlite::{params, Connection, OptionalExtension, Result};
+use crate::feeds::{EntryKey, Feed, FeedEntry};
+use rusqlite::{params, Connection, OptionalExtension, Result, Row};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -8,6 +8,16 @@ pub struct CacheStats {
   pub entry_count: usize,
   pub read_count: usize,
   pub unread_count: usize,
+}
+
+/// Boolean per-entry columns that can be changed in bulk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryFlag {
+  Read,
+  Starred,
+  /// Soft delete: the row stays, so re-fetching the feed (which upserts on the
+  /// same key) never resurrects the entry.
+  Deleted,
 }
 
 pub struct FeedCache {
@@ -34,7 +44,8 @@ impl FeedCache {
         last_fetched INTEGER NOT NULL,
         tags TEXT,
         position INTEGER NOT NULL DEFAULT 0,
-        refresh_interval_secs INTEGER
+        refresh_interval_secs INTEGER,
+        archived INTEGER NOT NULL DEFAULT 0
       )",
       [],
     )?;
@@ -51,6 +62,7 @@ impl FeedCache {
         read INTEGER NOT NULL DEFAULT 0,
         scroll_position INTEGER NOT NULL DEFAULT 0,
         deleted INTEGER NOT NULL DEFAULT 0,
+        starred INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY(feed_id) REFERENCES feeds(id) ON DELETE CASCADE
       )",
       [],
@@ -124,6 +136,40 @@ impl FeedCache {
       )?;
     }
 
+    // Migrate existing databases that may lack the starred column
+    let has_starred_col: bool = conn
+      .query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('entries') WHERE name = 'starred'",
+        [],
+        |row| row.get::<_, i64>(0),
+      )
+      .unwrap_or(0)
+      > 0;
+
+    if !has_starred_col {
+      conn.execute(
+        "ALTER TABLE entries ADD COLUMN starred INTEGER NOT NULL DEFAULT 0",
+        [],
+      )?;
+    }
+
+    // Migrate existing databases that may lack the archived column
+    let has_archived_col: bool = conn
+      .query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('feeds') WHERE name = 'archived'",
+        [],
+        |row| row.get::<_, i64>(0),
+      )
+      .unwrap_or(0)
+      > 0;
+
+    if !has_archived_col {
+      conn.execute(
+        "ALTER TABLE feeds ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+        [],
+      )?;
+    }
+
     conn.execute("CREATE INDEX IF NOT EXISTS idx_feed_url ON feeds(url)", [])?;
 
     // Unique index that drives incremental upserts in save_feed.
@@ -173,7 +219,8 @@ impl FeedCache {
          last_fetched          = excluded.last_fetched,
          tags                  = excluded.tags,
          position              = excluded.position,
-         refresh_interval_secs = excluded.refresh_interval_secs
+         refresh_interval_secs = excluded.refresh_interval_secs,
+         archived              = 0
        RETURNING id",
       params![
         feed.url,
@@ -199,7 +246,7 @@ impl FeedCache {
          text  = excluded.text,
          links = excluded.links,
          media = excluded.media
-         -- `read` and `scroll_position` are intentionally omitted: never reset on re-fetch",
+         -- `read`, `starred` and `scroll_position` are intentionally omitted: never reset on re-fetch",
     )?;
 
     for entry in &feed.entries {
@@ -219,31 +266,43 @@ impl FeedCache {
     tx.commit()
   }
 
-  /// Internal helper — sets `read = 1` or `read = 0` for a specific entry.
-  fn set_entry_read(
-    &self,
-    feed_url: &str,
-    entry_title: &str,
-    published: Option<&str>,
-    read: bool,
-  ) -> Result<()> {
-    self.conn.execute(
-      "UPDATE entries SET read = ?4
-       WHERE feed_id = (SELECT id FROM feeds WHERE url = ?1)
-         AND title = ?2
-         AND (published = ?3 OR (published IS NULL AND ?3 IS NULL))",
-      params![feed_url, entry_title, published, read as i64],
-    )?;
-    Ok(())
-  }
-
   pub fn mark_entry_read(
     &self,
     feed_url: &str,
     entry_title: &str,
     published: Option<&str>,
   ) -> Result<()> {
-    self.set_entry_read(feed_url, entry_title, published, true)
+    self.conn.execute(
+      "UPDATE entries SET read = 1
+       WHERE feed_id = (SELECT id FROM feeds WHERE url = ?1)
+         AND title = ?2
+         AND published IS ?3",
+      params![feed_url, entry_title, published],
+    )?;
+    Ok(())
+  }
+
+  /// Set one flag on many entries in a single transaction, so either all of
+  /// them change or none do.
+  pub fn set_entries_flag(&self, keys: &[EntryKey], flag: EntryFlag, value: bool) -> Result<()> {
+    let column = match flag {
+      EntryFlag::Read => "read",
+      EntryFlag::Starred => "starred",
+      EntryFlag::Deleted => "deleted",
+    };
+    let tx = self.conn.unchecked_transaction()?;
+    {
+      let mut stmt = tx.prepare(&format!(
+        "UPDATE entries SET {column} = ?4
+         WHERE feed_id = (SELECT id FROM feeds WHERE url = ?1)
+           AND title = ?2
+           AND published IS ?3"
+      ))?;
+      for key in keys {
+        stmt.execute(params![key.feed_url, key.title, key.published, value])?;
+      }
+    }
+    tx.commit()
   }
 
   /// Mark every entry of a feed as read in a single statement.
@@ -252,35 +311,6 @@ impl FeedCache {
       "UPDATE entries SET read = 1
        WHERE feed_id = (SELECT id FROM feeds WHERE url = ?1)",
       params![feed_url],
-    )?;
-    Ok(())
-  }
-
-  pub fn mark_entry_unread(
-    &self,
-    feed_url: &str,
-    entry_title: &str,
-    published: Option<&str>,
-  ) -> Result<()> {
-    self.set_entry_read(feed_url, entry_title, published, false)
-  }
-
-  /// Soft-delete a single entry: marks it `deleted` rather than removing the
-  /// row outright, so that re-fetching the feed (which upserts on the same
-  /// feed_id + title + published key) never resurrects it. `load_all_feeds`
-  /// and `get_stats` filter out `deleted = 1` rows.
-  pub fn delete_entry(
-    &self,
-    feed_url: &str,
-    entry_title: &str,
-    published: Option<&str>,
-  ) -> Result<()> {
-    self.conn.execute(
-      "UPDATE entries SET deleted = 1
-       WHERE feed_id = (SELECT id FROM feeds WHERE url = ?1)
-         AND title = ?2
-         AND (published = ?3 OR (published IS NULL AND ?3 IS NULL))",
-      params![feed_url, entry_title, published],
     )?;
     Ok(())
   }
@@ -310,11 +340,11 @@ impl FeedCache {
   pub fn load_all_feeds(&self) -> Result<Vec<Feed>> {
     let mut feed_stmt = self
       .conn
-      .prepare("SELECT id, url, title, tags FROM feeds ORDER BY position")?;
+      .prepare("SELECT id, url, title, tags, archived FROM feeds ORDER BY position")?;
 
     // Prepare the entry query once — reused for every feed in the loop below.
     let mut entry_stmt = self.conn.prepare(
-      "SELECT title, published, text, links, media, read, scroll_position
+      "SELECT title, published, text, links, media, read, scroll_position, starred
        FROM entries
        WHERE feed_id = ?1 AND deleted = 0
        ORDER BY published DESC",
@@ -327,44 +357,18 @@ impl FeedCache {
           row.get::<_, String>(1)?,
           row.get::<_, String>(2)?,
           row.get::<_, Option<String>>(3)?,
+          row.get::<_, bool>(4)?,
         ))
       })?
       .collect::<Result<Vec<_>>>()?;
 
     let mut feeds = Vec::with_capacity(feed_data.len());
 
-    for (feed_id, url, title, tags_json) in feed_data {
+    for (feed_id, url, title, tags_json, archived) in feed_data {
       let tags = tags_json.and_then(|json| serde_json::from_str(&json).ok());
 
       let entries = entry_stmt
-        .query_map(params![feed_id], |row| {
-          let title: String = row.get(0)?;
-          let published: Option<String> = row.get(1)?;
-          let text: String = row.get(2)?;
-          let links_json: String = row.get(3)?;
-          let media_str: String = row.get(4)?;
-          let read: i64 = row.get(5)?;
-          let scroll_position: i64 = row.get(6)?;
-
-          let links: Vec<String> = serde_json::from_str(&links_json).unwrap_or_default();
-          let media = if media_str.is_empty() {
-            None
-          } else {
-            Some(media_str)
-          };
-
-          Ok(FeedEntry {
-            title,
-            published,
-            text,
-            links,
-            media,
-            feed_title: None,
-            feed_url: None,
-            read: read != 0,
-            scroll_position: scroll_position.max(0) as usize,
-          })
-        })?
+        .query_map(params![feed_id], entry_from_row)?
         .collect::<Result<Vec<_>>>()?;
 
       feeds.push(Feed {
@@ -372,6 +376,7 @@ impl FeedCache {
         title,
         entries,
         tags,
+        archived,
       });
     }
 
@@ -383,7 +388,7 @@ impl FeedCache {
     let feed_row = self
       .conn
       .query_row(
-        "SELECT id, url, title, tags FROM feeds WHERE url = ?1",
+        "SELECT id, url, title, tags, archived FROM feeds WHERE url = ?1",
         params![url],
         |row| {
           Ok((
@@ -391,53 +396,27 @@ impl FeedCache {
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, Option<String>>(3)?,
+            row.get::<_, bool>(4)?,
           ))
         },
       )
       .optional()?;
 
-    let Some((feed_id, url, title, tags_json)) = feed_row else {
+    let Some((feed_id, url, title, tags_json, archived)) = feed_row else {
       return Ok(None);
     };
 
     let tags = tags_json.and_then(|json| serde_json::from_str(&json).ok());
 
     let mut entry_stmt = self.conn.prepare(
-      "SELECT title, published, text, links, media, read, scroll_position
+      "SELECT title, published, text, links, media, read, scroll_position, starred
        FROM entries
        WHERE feed_id = ?1 AND deleted = 0
        ORDER BY published DESC",
     )?;
 
     let entries = entry_stmt
-      .query_map(params![feed_id], |row| {
-        let title: String = row.get(0)?;
-        let published: Option<String> = row.get(1)?;
-        let text: String = row.get(2)?;
-        let links_json: String = row.get(3)?;
-        let media_str: String = row.get(4)?;
-        let read: i64 = row.get(5)?;
-        let scroll_position: i64 = row.get(6)?;
-
-        let links: Vec<String> = serde_json::from_str(&links_json).unwrap_or_default();
-        let media = if media_str.is_empty() {
-          None
-        } else {
-          Some(media_str)
-        };
-
-        Ok(FeedEntry {
-          title,
-          published,
-          text,
-          links,
-          media,
-          feed_title: None,
-          feed_url: None,
-          read: read != 0,
-          scroll_position: scroll_position.max(0) as usize,
-        })
-      })?
+      .query_map(params![feed_id], entry_from_row)?
       .collect::<Result<Vec<_>>>()?;
 
     Ok(Some(Feed {
@@ -445,6 +424,7 @@ impl FeedCache {
       title,
       entries,
       tags,
+      archived,
     }))
   }
 
@@ -461,10 +441,11 @@ impl FeedCache {
       .optional()
   }
 
-  /// Check if a feed exists in cache
+  /// Check if a feed exists in cache. Archived feeds do not count, so a feed
+  /// that is added back to `feeds.toml` gets fetched again.
   pub fn has_feed(&self, url: &str) -> Result<bool> {
     let count: i64 = self.conn.query_row(
-      "SELECT COUNT(*) FROM feeds WHERE url = ?1",
+      "SELECT COUNT(*) FROM feeds WHERE url = ?1 AND archived = 0",
       params![url],
       |row| row.get(0),
     )?;
@@ -474,40 +455,50 @@ impl FeedCache {
   /// Remove every feed from the cache whose URL is **not** present in
   /// `active_urls` (i.e. feeds that have been deleted from `feeds.toml`).
   ///
-  /// Entries belonging to removed feeds are deleted automatically thanks to
-  /// the `ON DELETE CASCADE` constraint defined in `init_schema`.
+  /// Favourites are kept: a removed feed that still has some is archived with
+  /// only those entries, instead of being deleted.
   ///
-  /// Returns the number of feeds that were pruned.
-  ///
-  /// Uses a single `DELETE … WHERE url NOT IN (…)` statement instead of the
-  /// previous SELECT-then-loop approach, eliminating the round-trip and all
-  /// intermediate allocations.
+  /// Returns the number of feeds that were deleted or newly archived.
   pub fn remove_dead_feeds(&self, active_urls: &[&str]) -> Result<usize> {
-    if active_urls.is_empty() {
-      // No active feeds at all — drop everything.
-      return self.conn.execute("DELETE FROM feeds", []);
-    }
-
-    // Build: DELETE FROM feeds WHERE url NOT IN (?1, ?2, …, ?N)
-    // rusqlite doesn't support variable-length IN lists natively, so we
-    // generate the placeholder string dynamically.  The input is trusted
-    // (URLs from feeds.toml), but we still use bound parameters so that
-    // URL strings with special chars are handled safely.
+    // rusqlite doesn't support variable-length IN lists natively, so the
+    // placeholders are generated. An empty list matches every feed.
     let placeholders = (1..=active_urls.len())
       .map(|i| format!("?{i}"))
       .collect::<Vec<_>>()
       .join(", ");
-    let sql = format!("DELETE FROM feeds WHERE url NOT IN ({placeholders})");
+    let dead = format!("url NOT IN ({placeholders})");
+    let args = || rusqlite::params_from_iter(active_urls);
 
-    self
-      .conn
-      .execute(&sql, rusqlite::params_from_iter(active_urls))
+    let tx = self.conn.unchecked_transaction()?;
+    tx.execute(
+      &format!(
+        "DELETE FROM entries
+         WHERE feed_id IN (SELECT id FROM feeds WHERE {dead})
+           AND NOT (starred = 1 AND deleted = 0)"
+      ),
+      args(),
+    )?;
+    let deleted = tx.execute(
+      &format!(
+        "DELETE FROM feeds
+         WHERE {dead} AND NOT EXISTS (SELECT 1 FROM entries WHERE feed_id = feeds.id)"
+      ),
+      args(),
+    )?;
+    let archived = tx.execute(
+      &format!("UPDATE feeds SET archived = 1 WHERE {dead} AND archived = 0"),
+      args(),
+    )?;
+    tx.commit()?;
+    Ok(deleted + archived)
   }
 
   /// Return `(url, title)` for every feed in the cache that is **not** present
-  /// in `active_urls`. Does not modify the database.
+  /// in `active_urls` and not already archived. Does not modify the database.
   pub fn list_dead_feeds(&self, active_urls: &[&str]) -> Result<Vec<(String, String)>> {
-    let mut stmt = self.conn.prepare("SELECT url, title FROM feeds")?;
+    let mut stmt = self
+      .conn
+      .prepare("SELECT url, title FROM feeds WHERE archived = 0")?;
     let active: HashSet<&str> = active_urls.iter().copied().collect();
     let dead = stmt
       .query_map([], |row| {
@@ -521,9 +512,12 @@ impl FeedCache {
 
   /// Aggregate statistics about the current cache contents.
   pub fn get_stats(&self) -> Result<CacheStats> {
-    let feed_count: i64 = self
-      .conn
-      .query_row("SELECT COUNT(*) FROM feeds", [], |r| r.get(0))?;
+    let feed_count: i64 =
+      self
+        .conn
+        .query_row("SELECT COUNT(*) FROM feeds WHERE archived = 0", [], |r| {
+          r.get(0)
+        })?;
     let entry_count: i64 =
       self
         .conn
@@ -553,6 +547,26 @@ impl FeedCache {
   }
 }
 
+/// Build an entry from a row selected as `title, published, text, links, media,
+/// read, scroll_position, starred`.
+fn entry_from_row(row: &Row) -> Result<FeedEntry> {
+  let links_json: String = row.get(3)?;
+  let media: String = row.get(4)?;
+  let scroll_position: i64 = row.get(6)?;
+  Ok(FeedEntry {
+    title: row.get(0)?,
+    published: row.get(1)?,
+    text: row.get(2)?,
+    links: serde_json::from_str(&links_json).unwrap_or_default(),
+    media: (!media.is_empty()).then_some(media),
+    feed_title: None,
+    feed_url: None,
+    read: row.get(5)?,
+    scroll_position: scroll_position.max(0) as usize,
+    starred: row.get(7)?,
+  })
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -560,6 +574,7 @@ mod tests {
   fn make_feed(url: &str, title: &str, entries: Vec<FeedEntry>) -> Feed {
     Feed {
       url: url.to_string(),
+      archived: false,
       title: title.to_string(),
       entries,
       tags: None,
@@ -577,7 +592,12 @@ mod tests {
       feed_url: None,
       read: false,
       scroll_position: 0,
+      starred: false,
     }
+  }
+
+  fn key(title: &str, published: Option<&str>) -> EntryKey {
+    EntryKey::new("https://example.com/rss", &make_entry(title, published))
   }
 
   #[test]
@@ -624,10 +644,10 @@ mod tests {
 
     cache.save_feed(&feed, 0, None).unwrap();
     cache
-      .delete_entry(
-        "https://example.com/rss",
-        "Post 1",
-        Some("2024-01-01T00:00:00Z"),
+      .set_entries_flag(
+        &[key("Post 1", Some("2024-01-01T00:00:00Z"))],
+        EntryFlag::Deleted,
+        true,
       )
       .unwrap();
 
@@ -734,10 +754,10 @@ mod tests {
 
     // Mark unread
     cache
-      .mark_entry_unread(
-        "https://example.com/rss",
-        "Post 1",
-        Some("2024-01-01T00:00:00Z"),
+      .set_entries_flag(
+        &[key("Post 1", Some("2024-01-01T00:00:00Z"))],
+        EntryFlag::Read,
+        false,
       )
       .unwrap();
     let feeds = cache.load_all_feeds().unwrap();
@@ -998,5 +1018,150 @@ mod tests {
     let cache = FeedCache::new_in_memory().unwrap();
     // Should not error, just affect zero rows
     cache.mark_feed_read("https://nonexistent.com/rss").unwrap();
+  }
+
+  #[test]
+  fn test_undone_delete_restores_state_and_survives_refetch() {
+    let cache = FeedCache::new_in_memory().unwrap();
+    let url = "https://example.com/rss";
+    let entries = vec![make_entry("A", None), make_entry("B", None)];
+    let feed = make_feed(url, "Feed", entries);
+    cache.save_feed(&feed, 0, None).unwrap();
+    let keys = [key("A", None), key("B", None)];
+
+    cache
+      .set_entries_flag(&keys[..1], EntryFlag::Starred, true)
+      .unwrap();
+    cache
+      .set_entries_flag(&keys, EntryFlag::Deleted, true)
+      .unwrap();
+    assert!(cache.load_all_feeds().unwrap()[0].entries.is_empty());
+
+    cache
+      .set_entries_flag(&keys[..1], EntryFlag::Deleted, false)
+      .unwrap();
+    cache.save_feed(&feed, 0, None).unwrap();
+    let entries = cache.load_feed_by_url(url).unwrap().unwrap().entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].title, "A");
+    assert!(entries[0].starred);
+  }
+
+  #[test]
+  fn test_favourites_survive_feed_removal() {
+    let cache = FeedCache::new_in_memory().unwrap();
+    let url = "https://example.com/rss";
+    let feed = make_feed(
+      url,
+      "Feed",
+      vec![
+        make_entry("Fav", None),
+        make_entry("Plain", None),
+        make_entry("Deleted fav", None),
+      ],
+    );
+    cache.save_feed(&feed, 0, None).unwrap();
+    cache
+      .set_entries_flag(
+        &[key("Fav", None), key("Deleted fav", None)],
+        EntryFlag::Starred,
+        true,
+      )
+      .unwrap();
+    cache
+      .set_entries_flag(&[key("Deleted fav", None)], EntryFlag::Deleted, true)
+      .unwrap();
+
+    assert_eq!(cache.list_dead_feeds(&[]).unwrap().len(), 1);
+    assert_eq!(cache.remove_dead_feeds(&["https://other"]).unwrap(), 1);
+
+    let feeds = cache.load_all_feeds().unwrap();
+    assert!(feeds[0].archived);
+    assert_eq!(feeds[0].entries.len(), 1);
+    assert_eq!(feeds[0].entries[0].title, "Fav");
+
+    // Already archived: nothing left to clean up or count, but re-adding the
+    // feed must fetch it again.
+    assert!(cache.list_dead_feeds(&[]).unwrap().is_empty());
+    assert_eq!(cache.remove_dead_feeds(&[]).unwrap(), 0);
+    assert_eq!(cache.get_stats().unwrap().feed_count, 0);
+    assert!(!cache.has_feed(url).unwrap());
+
+    cache.save_feed(&feed, 0, None).unwrap();
+    let feeds = cache.load_all_feeds().unwrap();
+    assert!(!feeds[0].archived);
+    assert_eq!(feeds[0].entries.len(), 3);
+    let starred: Vec<&str> = feeds[0]
+      .entries
+      .iter()
+      .filter(|e| e.starred)
+      .map(|e| e.title.as_str())
+      .collect();
+    assert_eq!(starred, ["Fav"]);
+  }
+
+  #[test]
+  fn test_archived_feed_is_removed_once_unstarred() {
+    let cache = FeedCache::new_in_memory().unwrap();
+    let feed = make_feed(
+      "https://example.com/rss",
+      "Feed",
+      vec![make_entry("Fav", None)],
+    );
+    cache.save_feed(&feed, 0, None).unwrap();
+    let keys = [key("Fav", None)];
+    cache
+      .set_entries_flag(&keys, EntryFlag::Starred, true)
+      .unwrap();
+    cache.remove_dead_feeds(&[]).unwrap();
+    cache
+      .set_entries_flag(&keys, EntryFlag::Starred, false)
+      .unwrap();
+    cache.remove_dead_feeds(&[]).unwrap();
+    assert!(cache.load_all_feeds().unwrap().is_empty());
+  }
+
+  #[test]
+  fn test_migrates_database_without_new_columns() {
+    let conn = Connection::open_in_memory().unwrap();
+    // Schema as of 0.2.3.
+    conn
+      .execute_batch(
+        "CREATE TABLE feeds (
+           id INTEGER PRIMARY KEY,
+           url TEXT NOT NULL UNIQUE,
+           title TEXT NOT NULL,
+           last_fetched INTEGER NOT NULL,
+           tags TEXT,
+           position INTEGER NOT NULL DEFAULT 0,
+           refresh_interval_secs INTEGER
+         );
+         CREATE TABLE entries (
+           id INTEGER PRIMARY KEY,
+           feed_id INTEGER NOT NULL,
+           title TEXT NOT NULL,
+           published TEXT,
+           text TEXT NOT NULL,
+           links TEXT NOT NULL,
+           media TEXT NOT NULL,
+           read INTEGER NOT NULL DEFAULT 0,
+           scroll_position INTEGER NOT NULL DEFAULT 0,
+           deleted INTEGER NOT NULL DEFAULT 0,
+           FOREIGN KEY(feed_id) REFERENCES feeds(id) ON DELETE CASCADE
+         );
+         INSERT INTO feeds VALUES (1, 'https://example.com/rss', 'Feed', 0, NULL, 0, NULL);
+         INSERT INTO entries VALUES (1, 1, 'Old', NULL, 'text', '[]', '', 1, 7, 0);",
+      )
+      .unwrap();
+    FeedCache::init_schema(&conn).unwrap();
+    // Running it again on a migrated database must be harmless.
+    FeedCache::init_schema(&conn).unwrap();
+
+    let feeds = FeedCache { conn }.load_all_feeds().unwrap();
+    assert!(!feeds[0].archived);
+    let entry = &feeds[0].entries[0];
+    assert!(entry.read);
+    assert!(!entry.starred);
+    assert_eq!(entry.scroll_position, 7);
   }
 }

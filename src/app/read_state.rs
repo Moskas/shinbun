@@ -1,346 +1,326 @@
-use super::types::{AppState, DisplayFeed};
+use super::types::{AppState, DisplayFeed, PendingDelete};
 use super::App;
+use crate::cache::EntryFlag;
+use crate::feeds::{EntryKey, FeedEntry};
+use std::collections::HashSet;
 
 impl App {
-  // ─── Read-state helpers ───────────────────────────────────────────────────
+  // ─── Entry lookup ─────────────────────────────────────────────────────────
 
-  /// Resolve a display entry to `(feed_vec_idx, entry_vec_idx, currently_read)`.
-  ///
-  /// Returns only `Copy` values so all borrows on `self` are fully released
-  /// before the caller proceeds to mutate — eliminating the need to clone any
-  /// string data.
-  ///
-  /// For `Regular` feeds the display-list entry index equals the raw entry index.
-  /// For `Query` feeds the function locates the matching canonical entry in
-  /// `self.feeds` by title + published date.  Because `self.display_feeds` and
-  /// `self.feeds` are distinct struct fields, the borrow checker allows both to
-  /// be borrowed simultaneously without conflict.
-  pub(super) fn resolve_entry(
-    &self,
-    display_feed_idx: usize,
-    entry_idx: usize,
-  ) -> Option<(usize, usize, bool)> {
-    match self.display_feeds.get(display_feed_idx)? {
-      DisplayFeed::Regular(i) => {
-        let i = *i;
-        let currently_read = self.feeds.get(i)?.entries.get(entry_idx)?.read;
-        Some((i, entry_idx, currently_read))
+  /// Find the canonical copy of an entry: `(feed_vec_idx, entry_vec_idx)`.
+  pub(super) fn locate_entry(&self, key: &EntryKey) -> Option<(usize, usize)> {
+    let feed_idx = self.feeds.iter().position(|f| f.url == key.feed_url)?;
+    let entry_idx = self.feeds[feed_idx]
+      .entries
+      .iter()
+      .position(|e| key.matches(&key.feed_url, e))?;
+    Some((feed_idx, entry_idx))
+  }
+
+  fn canonical_entry(&self, key: &EntryKey) -> Option<&FeedEntry> {
+    let (feed_idx, entry_idx) = self.locate_entry(key)?;
+    self.feeds[feed_idx].entries.get(entry_idx)
+  }
+
+  /// Identity of the entry open in the reader.
+  fn open_entry_key(&self) -> Option<EntryKey> {
+    self
+      .display_feeds
+      .get(self.feed_index)?
+      .entry_key(&self.feeds, self.input.current_entry_relative_index?)
+  }
+
+  /// Entries that an action key applies to: the open entry in the reader, the
+  /// marked entries in the list, or the selected one if none are marked.
+  fn action_targets(&self) -> Vec<EntryKey> {
+    match self.state {
+      AppState::BrowsingFeeds => Vec::new(),
+      AppState::ViewingEntry => self.open_entry_key().into_iter().collect(),
+      AppState::BrowsingEntries if !self.marked_entries.is_empty() => {
+        self.marked_entries.iter().cloned().collect()
       }
-
-      DisplayFeed::Query { entries, .. } => {
-        let entry = entries.get(entry_idx)?;
-        let currently_read = entry.read;
-
-        // Locate the source feed by its URL (unique) rather than title, so
-        // that two feeds with the same display name are distinguished correctly.
-        // self.feeds is a different field from self.display_feeds → simultaneous
-        // immutable borrows are permitted by the borrow checker.
-        let feed_vec_idx = entry
-          .feed_url
-          .as_deref()
-          .and_then(|url| self.feeds.iter().position(|f| f.url == url))?;
-
-        // Locate the raw entry by title + published date.
-        let entry_title = entry.title.as_str();
-        let entry_published = entry.published.as_deref();
-        let entry_vec_idx = self.feeds[feed_vec_idx]
-          .entries
-          .iter()
-          .position(|e| e.title == entry_title && e.published.as_deref() == entry_published)?;
-
-        // Return only Copy values — all borrows on self are released here.
-        Some((feed_vec_idx, entry_vec_idx, currently_read))
-      }
+      AppState::BrowsingEntries => self
+        .resolve_current_entry_idx()
+        .and_then(|idx| {
+          self
+            .display_feeds
+            .get(self.feed_index)?
+            .entry_key(&self.feeds, idx)
+        })
+        .into_iter()
+        .collect(),
     }
   }
 
-  /// Update the `read` flag on the canonical entry and mirror the change into
-  /// any query `DisplayFeed`s that reference the same entry.
+  /// Apply `update` to the in-memory copies of `keys`: the canonical entries in
+  /// `self.feeds` and any clones held by query `DisplayFeed`s.
   ///
-  /// Takes indices instead of string keys.  This allows:
-  ///   • a mutable borrow of `self.feeds` (to update the canonical entry), then
-  ///   • an immutable borrow of `self.feeds` (for title/published match data), and
-  ///   • a simultaneous mutable borrow of `self.display_feeds` (to update query copies),
-  /// all without allocating — Rust's borrow checker permits simultaneous borrows
-  /// of distinct struct fields.
-  pub(super) fn sync_read_state(&mut self, feed_vec_idx: usize, entry_vec_idx: usize, read: bool) {
-    // 1. Update the one canonical copy in self.feeds.
-    if let Some(entry) = self
-      .feeds
-      .get_mut(feed_vec_idx)
-      .and_then(|f| f.entries.get_mut(entry_vec_idx))
-    {
-      entry.read = read;
+  /// Query membership is deliberately not recomputed, so an entry does not
+  /// vanish from a `+unread` view the moment it is read.
+  fn update_entries(&mut self, keys: &[EntryKey], update: impl Fn(&mut FeedEntry)) {
+    let keys: HashSet<(&str, &str, Option<&str>)> = keys.iter().map(key_ref).collect();
+    for feed in &mut self.feeds {
+      for entry in &mut feed.entries {
+        if keys.contains(&(&feed.url, &entry.title, entry.published.as_deref())) {
+          update(entry);
+        }
+      }
     }
-
-    // 2. Borrow url/title/published from self.feeds for query-entry matching.
-    //    self.display_feeds is a different field → the mutable borrow below is allowed.
-    let Some(feed) = self.feeds.get(feed_vec_idx) else {
-      return;
-    };
-    let Some(entry) = feed.entries.get(entry_vec_idx) else {
-      return;
-    };
-    let feed_url = feed.url.as_str();
-    let entry_title = entry.title.as_str();
-    let entry_published = entry.published.as_deref();
-
-    // 3. Mirror into query DisplayFeeds (different field from self.feeds).
-    for df in self.display_feeds.iter_mut() {
+    for df in &mut self.display_feeds {
       if let DisplayFeed::Query { entries, .. } = df {
-        for qe in entries.iter_mut() {
-          if qe.feed_url.as_deref() == Some(feed_url)
-            && qe.title == entry_title
-            && qe.published.as_deref() == entry_published
-          {
-            qe.read = read;
+        for entry in entries {
+          if keys.contains(&query_entry_ref(entry)) {
+            update(entry);
           }
         }
       }
     }
   }
 
-  pub(super) fn toggle_selected_entry_read(&mut self, entry_idx: usize) {
-    let Some((feed_vec_idx, entry_vec_idx, currently_read)) =
-      self.resolve_entry(self.feed_index, entry_idx)
-    else {
-      return;
-    };
+  // ─── Marks ────────────────────────────────────────────────────────────────
 
-    let new_read = !currently_read;
+  /// Mark or unmark the selected entry, then move down.
+  pub(super) fn toggle_mark(&mut self) {
+    let key = self.resolve_current_entry_idx().and_then(|idx| {
+      self
+        .display_feeds
+        .get(self.feed_index)?
+        .entry_key(&self.feeds, idx)
+    });
+    if let Some(key) = key {
+      if !self.marked_entries.remove(&key) {
+        self.marked_entries.insert(key);
+      }
+      self.handle_down();
+    }
+  }
 
-    // self.cache is a distinct struct field from self.feeds, so &mut self.cache
-    // and &self.feeds[..] can coexist — no string clones needed for the arguments.
-    let db_result = if new_read {
-      self.cache.mark_entry_read(
-        &self.feeds[feed_vec_idx].url,
-        &self.feeds[feed_vec_idx].entries[entry_vec_idx].title,
-        self.feeds[feed_vec_idx].entries[entry_vec_idx]
-          .published
-          .as_deref(),
-      )
+  /// Mark every visible entry, or unmark all if they already are.
+  pub(super) fn toggle_mark_all(&mut self) {
+    let visible = self.visible_entry_keys();
+    if self.marked_entries == visible {
+      self.marked_entries.clear();
     } else {
-      self.cache.mark_entry_unread(
-        &self.feeds[feed_vec_idx].url,
-        &self.feeds[feed_vec_idx].entries[entry_vec_idx].title,
-        self.feeds[feed_vec_idx].entries[entry_vec_idx]
-          .published
-          .as_deref(),
-      )
-    };
+      self.marked_entries = visible;
+    }
+  }
 
-    if let Err(e) = db_result {
+  pub(super) fn visible_entry_keys(&self) -> HashSet<EntryKey> {
+    let Some(df) = self.display_feeds.get(self.feed_index) else {
+      return HashSet::new();
+    };
+    self
+      .visible_entry_indices()
+      .iter()
+      .filter_map(|&idx| df.entry_key(&self.feeds, idx))
+      .collect()
+  }
+
+  // ─── Read and favourite state ─────────────────────────────────────────────
+
+  /// Mark the targets read, or unread if they all are read already.
+  pub(super) fn toggle_read(&mut self) {
+    let keys = self.action_targets();
+    if keys.is_empty() {
+      return;
+    }
+    let read = keys
+      .iter()
+      .any(|key| self.canonical_entry(key).is_some_and(|e| !e.read));
+
+    if let Err(e) = self.cache.set_entries_flag(&keys, EntryFlag::Read, read) {
       self.push_error("Cache", format!("Failed to toggle entry read state: {}", e));
       return;
     }
-
-    self.sync_read_state(feed_vec_idx, entry_vec_idx, new_read);
+    self.update_entries(&keys, |entry| entry.read = read);
 
     // Manually marking an entry unread means "I haven't read this" — clear
     // any saved reading progress too, otherwise reopening it would resume
     // at/past the bottom and the next render's bottom-detection would
     // immediately flip it back to read.
-    if !new_read {
-      if let Err(e) = self.cache.set_entry_scroll_position(
-        &self.feeds[feed_vec_idx].url,
-        &self.feeds[feed_vec_idx].entries[entry_vec_idx].title,
-        self.feeds[feed_vec_idx].entries[entry_vec_idx]
-          .published
-          .as_deref(),
-        0,
-      ) {
-        self.push_error("Cache", format!("Failed to reset scroll position: {}", e));
+    if !read {
+      for key in &keys {
+        self.save_scroll_position(key, 0);
       }
-      self.sync_scroll_position(feed_vec_idx, entry_vec_idx, 0);
-      if self.input.current_entry_relative_index == Some(entry_idx) {
+      if self.state == AppState::ViewingEntry {
         self.entry_scroll = 0;
       }
     }
 
     self.invalidate_visible_indices();
+    self.clamp_entry_selection();
   }
 
-  /// Show the confirmation popup for deleting a single entry. Captures the
-  /// entry's identity (feed_url, title, published) rather than its display
-  /// index, so a background feed update while the popup is open can't cause
-  /// 'y' to delete the wrong entry.
-  pub(super) fn request_delete_selected_entry(&mut self, entry_idx: usize) {
-    let Some((feed_vec_idx, entry_vec_idx, _)) = self.resolve_entry(self.feed_index, entry_idx)
-    else {
+  /// Make the targets favourites, or stop that if they all are already.
+  pub(super) fn toggle_starred(&mut self) {
+    let keys = self.action_targets();
+    if keys.is_empty() {
       return;
-    };
-    let feed = &self.feeds[feed_vec_idx];
-    let entry = &feed.entries[entry_vec_idx];
-    self.confirm_delete_entry_title = entry.title.clone();
-    self.confirm_delete_entry = Some((
-      feed.url.clone(),
-      entry.title.clone(),
-      entry.published.clone(),
-    ));
-    self.show_confirm_delete_popup = true;
-  }
-
-  /// Permanently remove a single entry (identified by feed_url + title +
-  /// published, not a display index) from the cache and in-memory state.
-  /// Called after the user confirms with 'y' in the delete popup.
-  pub(super) fn delete_entry_by_identity(
-    &mut self,
-    feed_url: &str,
-    entry_title: &str,
-    entry_published: Option<&str>,
-  ) {
-    let Some(feed_vec_idx) = self.feeds.iter().position(|f| f.url == feed_url) else {
-      return;
-    };
-    let Some(entry_vec_idx) = self.feeds[feed_vec_idx]
-      .entries
+    }
+    let starred = keys
       .iter()
-      .position(|e| e.title == entry_title && e.published.as_deref() == entry_published)
-    else {
+      .any(|key| self.canonical_entry(key).is_some_and(|e| !e.starred));
+
+    if let Err(e) = self
+      .cache
+      .set_entries_flag(&keys, EntryFlag::Starred, starred)
+    {
+      self.push_error("Cache", format!("Failed to toggle favourite: {}", e));
+      return;
+    }
+    self.update_entries(&keys, |entry| entry.starred = starred);
+  }
+
+  /// Mark the open entry read. Called when the reader reaches its bottom.
+  pub(super) fn mark_open_entry_read(&mut self) {
+    let already_read = self
+      .input
+      .current_entry_relative_index
+      .and_then(|idx| {
+        self
+          .display_feeds
+          .get(self.feed_index)?
+          .entries(&self.feeds)
+          .get(idx)
+      })
+      .is_none_or(|entry| entry.read);
+    if already_read {
+      return;
+    }
+    let Some(key) = self.open_entry_key() else {
       return;
     };
 
     if let Err(e) = self
       .cache
-      .delete_entry(feed_url, entry_title, entry_published)
+      .mark_entry_read(&key.feed_url, &key.title, key.published.as_deref())
     {
-      self.push_error("Cache", format!("Failed to delete entry: {}", e));
-      return;
-    }
-
-    // 1. Remove from the canonical Vec — shifts every subsequent index down by one.
-    self.feeds[feed_vec_idx].entries.remove(entry_vec_idx);
-
-    // 2. Remove the matching entry from every Query DisplayFeed that aggregated it.
-    for df in self.display_feeds.iter_mut() {
-      if let DisplayFeed::Query { entries, .. } = df {
-        entries.retain(|qe| {
-          !(qe.feed_url.as_deref() == Some(feed_url)
-            && qe.title == entry_title
-            && qe.published.as_deref() == entry_published)
-        });
-      }
-    }
-
-    // 3. Leaving the entry viewer — can't keep viewing a deleted entry.
-    if self.state == AppState::ViewingEntry {
-      self.input.current_entry_relative_index = None;
-      self.state = AppState::BrowsingEntries;
-    }
-
-    self.invalidate_visible_indices();
-
-    // 4. Re-clamp selection — deletion may have shrunk the visible list.
-    let len = self.visible_entry_indices().len();
-    if let Some(sel) = self.entry_list_state.selected() {
-      if len == 0 {
-        self.entry_list_state.select(None);
-      } else if sel >= len {
-        self.entry_list_state.select(Some(len - 1));
-      }
-    }
-  }
-
-  pub(super) fn mark_selected_entry_read(&mut self, entry_idx: usize) {
-    let Some((feed_vec_idx, entry_vec_idx, already_read)) =
-      self.resolve_entry(self.feed_index, entry_idx)
-    else {
-      return;
-    };
-
-    if already_read {
-      return;
-    }
-
-    // Same field-borrow trick — no clone needed.
-    if let Err(e) = self.cache.mark_entry_read(
-      &self.feeds[feed_vec_idx].url,
-      &self.feeds[feed_vec_idx].entries[entry_vec_idx].title,
-      self.feeds[feed_vec_idx].entries[entry_vec_idx]
-        .published
-        .as_deref(),
-    ) {
       self.push_error("Cache", format!("Failed to mark entry read: {}", e));
       return;
     }
-
-    self.sync_read_state(feed_vec_idx, entry_vec_idx, true);
+    self.update_entries(&[key], |entry| entry.read = true);
     self.invalidate_visible_indices();
   }
 
-  /// Update `scroll_position` on the canonical entry and mirror the change
-  /// into any query `DisplayFeed`s that reference the same entry.
-  ///
-  /// Mirrors `sync_read_state` but never calls `invalidate_visible_indices` —
-  /// scroll position doesn't affect the hide-read filter.
-  pub(super) fn sync_scroll_position(
-    &mut self,
-    feed_vec_idx: usize,
-    entry_vec_idx: usize,
-    position: usize,
-  ) {
-    // 1. Update the one canonical copy in self.feeds.
-    if let Some(entry) = self
-      .feeds
-      .get_mut(feed_vec_idx)
-      .and_then(|f| f.entries.get_mut(entry_vec_idx))
+  // ─── Scroll position ──────────────────────────────────────────────────────
+
+  fn save_scroll_position(&mut self, key: &EntryKey, position: usize) {
+    if self
+      .canonical_entry(key)
+      .is_none_or(|e| e.scroll_position == position)
     {
-      entry.scroll_position = position;
-    }
-
-    // 2. Borrow url/title/published from self.feeds for query-entry matching.
-    let Some(feed) = self.feeds.get(feed_vec_idx) else {
       return;
-    };
-    let Some(entry) = feed.entries.get(entry_vec_idx) else {
-      return;
-    };
-    let feed_url = feed.url.as_str();
-    let entry_title = entry.title.as_str();
-    let entry_published = entry.published.as_deref();
-
-    // 3. Mirror into query DisplayFeeds (different field from self.feeds).
-    for df in self.display_feeds.iter_mut() {
-      if let DisplayFeed::Query { entries, .. } = df {
-        for qe in entries.iter_mut() {
-          if qe.feed_url.as_deref() == Some(feed_url)
-            && qe.title == entry_title
-            && qe.published.as_deref() == entry_published
-          {
-            qe.scroll_position = position;
-          }
-        }
-      }
     }
+    if let Err(e) = self.cache.set_entry_scroll_position(
+      &key.feed_url,
+      &key.title,
+      key.published.as_deref(),
+      position,
+    ) {
+      self.push_error("Cache", format!("Failed to persist scroll position: {}", e));
+    }
+    self.update_entries(std::slice::from_ref(key), |entry| {
+      entry.scroll_position = position
+    });
   }
 
   /// Persist the currently open entry's live scroll position to the cache
   /// and sync it into in-memory state. Called on leaving the entry (back or
   /// quit), not on every scroll tick, to avoid hitting SQLite per keypress.
   pub(super) fn persist_current_entry_scroll(&mut self) {
-    let Some(real_idx) = self.input.current_entry_relative_index else {
-      return;
-    };
-    let Some((feed_vec_idx, entry_vec_idx, _)) = self.resolve_entry(self.feed_index, real_idx)
-    else {
-      return;
-    };
+    if let Some(key) = self.open_entry_key() {
+      self.save_scroll_position(&key, self.entry_scroll.min(self.entry_max_scroll));
+    }
+  }
 
-    let position = self.entry_scroll.min(self.entry_max_scroll);
+  // ─── Deleting ─────────────────────────────────────────────────────────────
 
-    if let Err(e) = self.cache.set_entry_scroll_position(
-      &self.feeds[feed_vec_idx].url,
-      &self.feeds[feed_vec_idx].entries[entry_vec_idx].title,
-      self.feeds[feed_vec_idx].entries[entry_vec_idx]
-        .published
-        .as_deref(),
-      position,
-    ) {
-      self.push_error("Cache", format!("Failed to persist scroll position: {}", e));
+  /// Show the confirmation popup for deleting the targeted entries.
+  pub(super) fn request_delete(&mut self) {
+    let mut keys = self.action_targets();
+    // Entries can be gone already, e.g. after a failed cache reload.
+    keys.retain(|key| self.locate_entry(key).is_some());
+    let starred = keys
+      .iter()
+      .filter(|key| self.canonical_entry(key).is_some_and(|e| e.starred))
+      .count();
+    let message = match (keys.as_slice(), starred) {
+      ([], _) => return,
+      ([key], 0) => format!("Delete \"{}\"?", key.title),
+      ([key], _) => format!("Delete favourite \"{}\"?", key.title),
+      (_, 0) => format!("Delete {} entries?", keys.len()),
+      (_, 1) => format!("Delete {} entries (1 favourite)?", keys.len()),
+      (_, n) => format!("Delete {} entries ({} favourites)?", keys.len(), n),
+    };
+    self.pending_delete = Some(PendingDelete { keys, message });
+  }
+
+  /// Remove entries from the cache and in-memory state, remembering them for
+  /// undo. Called after the user confirms with 'y' in the delete popup.
+  pub(super) fn delete_entries(&mut self, keys: Vec<EntryKey>) {
+    if let Err(e) = self.cache.set_entries_flag(&keys, EntryFlag::Deleted, true) {
+      self.push_error("Cache", format!("Failed to delete: {}", e));
+      return;
     }
 
-    self.sync_scroll_position(feed_vec_idx, entry_vec_idx, position);
+    let deleted: HashSet<(&str, &str, Option<&str>)> = keys.iter().map(key_ref).collect();
+    for feed in &mut self.feeds {
+      let url = feed.url.as_str();
+      feed
+        .entries
+        .retain(|e| !deleted.contains(&(url, &e.title, e.published.as_deref())));
+    }
+    for df in &mut self.display_feeds {
+      if let DisplayFeed::Query { entries, .. } = df {
+        entries.retain(|e| !deleted.contains(&query_entry_ref(e)));
+      }
+    }
+    self.deleted_batches.push(keys);
+    self.marked_entries.clear();
+
+    // Leaving the entry viewer — can't keep viewing a deleted entry.
+    if self.state == AppState::ViewingEntry {
+      self.input.current_entry_relative_index = None;
+      self.state = AppState::BrowsingEntries;
+    }
+
+    self.invalidate_visible_indices();
+    self.clamp_entry_selection();
   }
+
+  /// Bring back the entries removed by the most recent delete.
+  pub(super) fn undo_delete(&mut self) {
+    let Some(keys) = self.deleted_batches.pop() else {
+      return;
+    };
+    if let Err(e) = self
+      .cache
+      .set_entries_flag(&keys, EntryFlag::Deleted, false)
+    {
+      self.push_error("Cache", format!("Failed to undo delete: {}", e));
+      self.deleted_batches.push(keys);
+      return;
+    }
+
+    let anchor = self.view_anchor();
+    let urls: HashSet<&str> = keys.iter().map(|key| key.feed_url.as_str()).collect();
+    for url in urls {
+      match self.cache.load_feed_by_url(url) {
+        Ok(Some(restored)) => {
+          if let Some(feed) = self.feeds.iter_mut().find(|f| f.url == url) {
+            *feed = restored;
+          }
+        }
+        // The feed was removed since, and its entries with it.
+        Ok(None) => {}
+        Err(e) => self.push_error("Cache", format!("Failed to reload feed: {}", e)),
+      }
+    }
+    self.rebuild_display_feeds();
+    self.restore_view(anchor);
+  }
+
+  // ─── Whole feeds ──────────────────────────────────────────────────────────
 
   /// Show the confirmation popup for marking the currently focused feed as read.
   pub(super) fn request_mark_feed_read(&mut self) {
@@ -358,84 +338,39 @@ impl App {
   /// Actually mark every entry of the focused feed as read.
   /// Called after the user confirms with 'y' in the popup.
   pub(super) fn mark_current_feed_read(&mut self) {
+    self.confirm_feed_name.clear();
     let Some(df) = self.display_feeds.get(self.feed_index) else {
-      self.confirm_feed_name.clear();
       return;
     };
+    let keys: Vec<EntryKey> = (0..df.entries(&self.feeds).len())
+      .filter_map(|idx| df.entry_key(&self.feeds, idx))
+      .collect();
 
-    match df {
-      DisplayFeed::Regular(i) => {
-        let i = *i;
-        let Some(feed) = self.feeds.get(i) else {
-          self.confirm_feed_name.clear();
-          return;
-        };
-        if let Err(e) = self.cache.mark_feed_read(&feed.url) {
-          self.push_error("Cache", format!("Failed to mark feed as read: {}", e));
-          self.confirm_feed_name.clear();
-          return;
-        }
-        // Update in-memory state for every entry
-        if let Some(feed) = self.feeds.get_mut(i) {
-          for entry in feed.entries.iter_mut() {
-            entry.read = true;
-          }
-        }
-      }
-      DisplayFeed::Query { .. } => {
-        // Collect entries as owned data so we can release the borrow on
-        // `self.display_feeds` before mutating `self.feeds` / `self.cache`.
-        let entries: Vec<(String, String, Option<String>)> = df
-          .entries(&self.feeds)
-          .iter()
-          .filter_map(|e| {
-            // Use the stored feed URL directly — it's the unique identifier
-            // and avoids ambiguity when two feeds share the same display name.
-            let feed_url = e.feed_url.clone()?;
-            Some((feed_url, e.title.clone(), e.published.clone()))
-          })
-          .collect();
-
-        // Mark each entry as read in the DB.
-        for (feed_url, entry_title, published) in &entries {
-          if let Err(e) = self
-            .cache
-            .mark_entry_read(feed_url, entry_title, published.as_deref())
-          {
-            self.push_error("Cache", format!("Failed to mark entry read: {}", e));
-          }
-        }
-
-        // Update in-memory state.
-        // Group the to-mark entries by feed URL so we scan `self.feeds` once
-        // per unique feed rather than once per entry (O(feeds + entries) vs
-        // the previous O(feeds × entries)).
-        use std::collections::HashMap;
-        let mut by_feed: HashMap<&str, Vec<(&str, Option<&str>)>> = HashMap::new();
-        for (feed_url, title, published) in &entries {
-          by_feed
-            .entry(feed_url.as_str())
-            .or_default()
-            .push((title.as_str(), published.as_deref()));
-        }
-        for feed in self.feeds.iter_mut() {
-          if let Some(entry_list) = by_feed.get(feed.url.as_str()) {
-            for entry in feed.entries.iter_mut() {
-              if entry_list
-                .iter()
-                .any(|(t, p)| *t == entry.title && *p == entry.published.as_deref())
-              {
-                entry.read = true;
-              }
-            }
-          }
-        }
-      }
+    let result = match df {
+      DisplayFeed::Regular(i) => self.cache.mark_feed_read(&self.feeds[*i].url),
+      DisplayFeed::Query { .. } => self.cache.set_entries_flag(&keys, EntryFlag::Read, true),
+    };
+    if let Err(e) = result {
+      self.push_error("Cache", format!("Failed to mark feed as read: {}", e));
+      return;
     }
 
-    // Mirror changes into query display feeds
+    let anchor = self.view_anchor();
+    self.update_entries(&keys, |entry| entry.read = true);
     self.rebuild_display_feeds();
-    self.invalidate_visible_indices();
-    self.confirm_feed_name.clear();
+    self.restore_view(anchor);
   }
+}
+
+fn key_ref(key: &EntryKey) -> (&str, &str, Option<&str>) {
+  (&key.feed_url, &key.title, key.published.as_deref())
+}
+
+/// Same as [`key_ref`], for an entry owned by a query `DisplayFeed`.
+fn query_entry_ref(entry: &FeedEntry) -> (&str, &str, Option<&str>) {
+  (
+    entry.feed_url.as_deref().unwrap_or_default(),
+    &entry.title,
+    entry.published.as_deref(),
+  )
 }

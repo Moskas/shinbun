@@ -1,4 +1,4 @@
-use crate::feeds::{Feed, FeedEntry};
+use crate::feeds::{EntryKey, Feed, FeedEntry};
 use crate::image_cache::DecodedImage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +50,37 @@ impl DisplayFeed {
   pub fn is_query(&self) -> bool {
     matches!(self, DisplayFeed::Query { .. })
   }
+
+  /// Identity of the entry at `entry_idx`. Query entries carry their source
+  /// feed URL; for Regular variants it comes from the feed itself.
+  pub fn entry_key(&self, feeds: &[Feed], entry_idx: usize) -> Option<EntryKey> {
+    let entry = self.entries(feeds).get(entry_idx)?;
+    let feed_url = match self {
+      DisplayFeed::Regular(i) => &feeds.get(*i)?.url,
+      DisplayFeed::Query { .. } => entry.feed_url.as_ref()?,
+    };
+    Some(EntryKey::new(feed_url, entry))
+  }
+}
+
+/// Entries awaiting the user's confirmation before being deleted.
+///
+/// Holds identities rather than list positions: a background feed update while
+/// the popup is open can shift positions.
+#[derive(Debug)]
+pub struct PendingDelete {
+  pub keys: Vec<EntryKey>,
+  pub message: String,
+}
+
+/// What the user is looking at, captured before the feed data is replaced so
+/// the same feed and entries can be found again afterwards.
+#[derive(Debug)]
+pub struct ViewAnchor {
+  /// URL of the selected feed; `None` for query feeds, whose position is fixed.
+  pub feed_url: Option<String>,
+  pub selected: Option<EntryKey>,
+  pub open: Option<EntryKey>,
 }
 
 /// Messages sent from background tasks to update feeds

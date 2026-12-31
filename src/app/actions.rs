@@ -338,6 +338,12 @@ impl App {
           "Add Feed"
         };
 
+        // Checked before touching feed_config, so a rejected submit can be retried.
+        if self.loading_state.is_loading {
+          self.add_feed_form.error = Some("A fetch is already in progress".to_string());
+          return;
+        }
+
         if let Some(orig_url) = self.add_feed_form.editing_url.clone() {
           match self.feed_config.iter().position(|fc| fc.link == orig_url) {
             Some(pos) => self.feed_config[pos] = new_feed.clone(),
@@ -345,11 +351,6 @@ impl App {
           }
         } else {
           self.feed_config.push(new_feed.clone());
-        }
-
-        if self.loading_state.is_loading {
-          self.add_feed_form.error = Some("A fetch is already in progress".to_string());
-          return;
         }
 
         if let Err(e) = write_feeds(&self.feeds_path, &self.feed_config) {

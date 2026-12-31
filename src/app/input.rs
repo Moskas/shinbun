@@ -244,6 +244,13 @@ pub struct InputState {
   pub search_matches: Vec<usize>,
   /// Current position within `search_matches` (for n/N cycling).
   pub search_match_cursor: usize,
+  /// True while the query prompt is open (triggered by 's').
+  pub query_active: bool,
+  pub query_input: TextInput,
+  /// Number of entries matching `query_input`; meaningless if it does not parse.
+  pub query_matches: usize,
+  /// Why `query_input` does not parse, if it does not.
+  pub query_error: Option<String>,
 }
 
 impl InputState {

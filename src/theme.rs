@@ -104,6 +104,9 @@ pub struct ThemeConfig {
   /// Unread entry source/feed-title color
   #[serde(default)]
   pub source: Option<String>,
+  /// Favourite marker color
+  #[serde(default)]
+  pub starred: Option<String>,
 
   // ── Search ────────────────────────────────────────────────────────────────
   /// Search prompt color
@@ -225,6 +228,7 @@ pub struct Theme {
   // ── Entry list ──
   pub date: Color,
   pub source: Color,
+  pub starred: Color,
 
   // ── Search ──
   pub search_prompt: Color,
@@ -290,6 +294,7 @@ impl Theme {
 
       date: resolve(&cfg.date, Color::Cyan),
       source: resolve(&cfg.source, Color::Yellow),
+      starred: resolve(&cfg.starred, Color::Yellow),
 
       search_prompt: resolve(&cfg.search_prompt, Color::Yellow),
       search_info: resolve(&cfg.search_info, Color::DarkGray),

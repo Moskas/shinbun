@@ -435,10 +435,11 @@ pub fn render(
 
   let inner_area = outer_block.inner(area);
 
+  let star = if entry.starred { "★ " } else { "" };
   let entry_block = if show_borders {
     Block::default()
       .title(Span::styled(
-        format!(" Entry  - {} ", entry.title),
+        format!(" Entry  - {}{} ", star, entry.title),
         Style::default().fg(theme.entry_title_bordered),
       ))
       .borders(Borders::ALL)
@@ -447,7 +448,7 @@ pub fn render(
   } else {
     Block::default()
       .title(Span::styled(
-        format!(" Entry - {}", entry.title),
+        format!(" Entry - {}{}", star, entry.title),
         Style::default().fg(theme.entry_title_plain),
       ))
       .padding(Padding::new(
@@ -616,6 +617,7 @@ mod tests {
       feed_url: None,
       read: false,
       scroll_position: 0,
+      starred: false,
     }
   }
 

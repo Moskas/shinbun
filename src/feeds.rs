@@ -44,11 +44,36 @@ pub struct Feed {
   pub title: String,
   pub entries: Vec<FeedEntry>,
   pub tags: Option<Vec<String>>,
+  /// Removed from `feeds.toml` but kept in the cache for its favourites.
+  pub archived: bool,
 }
 
 // ─── Entry ────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+/// Identifies an entry across refreshes, matching the unique index in the cache.
+/// Unlike a list position it stays valid when entries are added or removed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EntryKey {
+  pub feed_url: String,
+  pub title: String,
+  pub published: Option<String>,
+}
+
+impl EntryKey {
+  pub fn new(feed_url: &str, entry: &FeedEntry) -> Self {
+    Self {
+      feed_url: feed_url.to_string(),
+      title: entry.title.clone(),
+      published: entry.published.clone(),
+    }
+  }
+
+  pub fn matches(&self, feed_url: &str, entry: &FeedEntry) -> bool {
+    self.feed_url == feed_url && self.title == entry.title && self.published == entry.published
+  }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct FeedEntry {
   pub title: String,
   pub published: Option<String>,
@@ -58,6 +83,7 @@ pub struct FeedEntry {
   pub feed_title: Option<String>, // Source feed title (for query feeds — display only)
   pub feed_url: Option<String>,   // Source feed URL (for query feeds — used for reliable lookup)
   pub read: bool,                 // Whether this entry has been read
+  pub starred: bool,              // Whether this entry is a favourite
   pub scroll_position: usize,     // Last-read scroll offset (rows), for resuming
 }
 
@@ -246,6 +272,7 @@ pub fn parse_single_feed(feed_config: FeedConfig, body: &str) -> Option<Feed> {
         feed_title: None,
         feed_url: None,
         read: false,
+        starred: false,
         scroll_position: 0,
       }
     })
@@ -253,6 +280,7 @@ pub fn parse_single_feed(feed_config: FeedConfig, body: &str) -> Option<Feed> {
 
   Some(Feed {
     url: feed_config.link,
+    archived: false,
     title,
     entries,
     tags: feed_config.tags,

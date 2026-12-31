@@ -1,5 +1,7 @@
 use super::types::{AppState, ListPane};
 use super::App;
+use crate::query;
+use crossterm::event::{KeyCode, KeyEvent};
 
 /// Scored fuzzy matching.  Returns `None` for no match, or `Some(score)` where
 /// a **lower** score is a **better** match.
@@ -239,6 +241,61 @@ impl App {
       self.input.search_match_cursor -= 1;
     }
     self.select_current_search_match();
+  }
+}
+
+impl App {
+  /// Open the query prompt, pre-filled with the query being viewed.
+  pub(super) fn open_query_prompt(&mut self) {
+    let mut query = self.active_query.clone().unwrap_or_default();
+    // The tags pane opens `tags:x`, which takes everything after it as tag
+    // names. Offer the equivalent `+x`, so that more terms can be added.
+    if let Some(term) = query::single_tag_term(&query) {
+      query = term;
+    }
+    self.input.query_input.set_value(query);
+    self.input.query_active = true;
+    self.update_query_status();
+  }
+
+  fn update_query_status(&mut self) {
+    match query::parse_query(&self.input.query_input) {
+      Ok(query) => {
+        self.input.query_matches = query.count(&self.feeds);
+        self.input.query_error = None;
+      }
+      Err(error) => self.input.query_error = Some(error),
+    }
+  }
+
+  /// Handle a keypress while the query prompt is open.
+  pub(super) fn handle_query_key(&mut self, key: KeyEvent) {
+    let input = &mut self.input.query_input;
+    match key.code {
+      KeyCode::Esc => self.input.query_active = false,
+      KeyCode::Enter => {
+        let query = input.trim().to_string();
+        if query.is_empty() {
+          self.input.query_active = false;
+        } else if self.input.query_error.is_none() {
+          self.input.query_active = false;
+          self.open_query(query);
+        }
+      }
+      KeyCode::Left => input.move_left(),
+      KeyCode::Right => input.move_right(),
+      KeyCode::Home => input.move_home(),
+      KeyCode::End => input.move_end(),
+      KeyCode::Backspace => {
+        input.backspace();
+        self.update_query_status();
+      }
+      KeyCode::Char(c) => {
+        input.insert_char(c);
+        self.update_query_status();
+      }
+      _ => {}
+    }
   }
 }
 

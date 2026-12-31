@@ -14,7 +14,7 @@ pub use types::*;
 
 use crate::cache::FeedCache;
 use crate::config::{Feed as FeedConfig, GeneralConfig, QueryFeed, UiConfig};
-use crate::feeds::{self, Feed};
+use crate::feeds::{self, EntryKey, Feed};
 use crate::image_cache::{DecodedImage, DiskImageCache};
 use crate::query;
 use crate::theme::Theme;
@@ -76,13 +76,12 @@ pub struct App {
   pub(crate) toc_selected: usize,
   pub(crate) show_confirm_popup: bool,
   pub(crate) confirm_feed_name: String,
-  pub(crate) show_confirm_delete_popup: bool,
-  /// Identity of the entry pending deletion, captured when the popup opens
-  /// (feed_url, title, published) rather than a display index — a background
-  /// feed update while the popup is open can shift indices, and unlike
-  /// mark-as-read this action isn't reversible.
-  pub(crate) confirm_delete_entry: Option<(String, String, Option<String>)>,
-  pub(crate) confirm_delete_entry_title: String,
+  /// Entries the delete popup is asking about; the popup is open while set.
+  pub(crate) pending_delete: Option<PendingDelete>,
+  /// Entries marked in the entry list for the next action.
+  pub(crate) marked_entries: HashSet<EntryKey>,
+  /// Batches deleted this session, most recent last, for undo.
+  pub(crate) deleted_batches: Vec<Vec<EntryKey>>,
   pub(crate) show_add_feed_popup: bool,
   pub(crate) add_feed_form: AddFeedForm,
   pub(crate) show_save_popup: bool,
@@ -90,10 +89,14 @@ pub struct App {
   pub(crate) input: InputState,
   pub(crate) cache: FeedCache,
   pub(crate) theme: Theme,
-  /// When the user is viewing a tag-filtered feed, this stores the tag query
-  /// string (e.g. "tags:tech") so that `rebuild_display_feeds` can preserve
-  /// the tag view across background feed refreshes.
-  pub(crate) active_tag_query: Option<String>,
+  /// Query behind the entry list when it was opened from the tags pane, the
+  /// Favourites key or the query prompt, so that `rebuild_display_feeds` can
+  /// preserve the view across background feed refreshes.
+  pub(crate) active_query: Option<String>,
+  /// `feed_index` to return to when the active query is closed.
+  pub(crate) query_return_feed: usize,
+  /// Approximate number of content rows in the last render, for half-page moves.
+  pub(crate) viewport_height: u16,
   /// Cached visible (unfiltered) entry indices for the currently selected feed.
   /// Invalidated whenever `hide_read`, `feed_index`, or entry data changes.
   pub(crate) visible_indices_cache: Vec<usize>,
@@ -156,7 +159,17 @@ impl App {
     let theme = Theme::from_config(&ui_config.theme);
 
     let tag_list = Self::build_tag_list(&feeds);
-    let cached_feed_count = feeds.len();
+    let cached_feed_count = feeds.iter().filter(|f| !f.archived).count();
+    let feed_errors = query_config
+      .iter()
+      .filter_map(|qf| {
+        let error = query::parse_query(&qf.query).err()?;
+        Some(FeedError {
+          name: format!("Query \"{}\"", qf.name),
+          error,
+        })
+      })
+      .collect();
 
     Self {
       feeds,
@@ -181,7 +194,7 @@ impl App {
       feed_tx,
       loading_state: LoadingState::idle(cached_feed_count),
       current_feed: None,
-      feed_errors: Vec::new(),
+      feed_errors,
       show_error_popup: false,
       error_scroll: 0,
       show_help_popup: false,
@@ -198,9 +211,9 @@ impl App {
       toc_selected: 0,
       show_confirm_popup: false,
       confirm_feed_name: String::new(),
-      show_confirm_delete_popup: false,
-      confirm_delete_entry: None,
-      confirm_delete_entry_title: String::new(),
+      pending_delete: None,
+      marked_entries: HashSet::new(),
+      deleted_batches: Vec::new(),
       show_add_feed_popup: false,
       add_feed_form: AddFeedForm::default(),
       show_save_popup: false,
@@ -211,7 +224,9 @@ impl App {
       },
       cache,
       theme,
-      active_tag_query: None,
+      active_query: None,
+      query_return_feed: 0,
+      viewport_height: 0,
       visible_indices_cache: Vec::new(),
       dirty: true,
       picker,
@@ -232,13 +247,13 @@ impl App {
 
   /// Whether any popup that can be drawn over the entry view is open.
   /// (The loading and error popups only render in the feed list view.)
-  fn entry_overlay_visible(&self) -> bool {
+  pub(crate) fn entry_overlay_visible(&self) -> bool {
     self.show_help_popup
       || self.show_links_popup
       || self.show_images_popup
       || self.show_toc_popup
       || self.show_confirm_popup
-      || self.show_confirm_delete_popup
+      || self.pending_delete.is_some()
       || self.show_add_feed_popup
       || self.show_save_popup
   }
@@ -271,9 +286,11 @@ impl App {
           }
         }
         drop(new_feeds);
+        let anchor = self.view_anchor();
         self.feeds.clear();
         self.feeds = self.cache.load_all_feeds().unwrap_or_default();
         self.rebuild_display_feeds();
+        self.restore_view(anchor);
       }
 
       FeedUpdate::FetchingFeed(name) => {
@@ -305,6 +322,7 @@ impl App {
         if let Err(e) = self.cache.save_feed(&feed, pos, interval) {
           self.push_error(&feed.title, format!("Failed to cache: {}", e));
         }
+        let anchor = self.view_anchor();
         // Reload only the updated feed from cache to pick up merged entries
         // (old entries preserved by the cache upsert), then replace in-place.
         if let Ok(Some(updated_feed)) = self.cache.load_feed_by_url(&feed.url) {
@@ -317,6 +335,7 @@ impl App {
           self.feeds = self.cache.load_all_feeds().unwrap_or_default();
         }
         self.rebuild_display_feeds();
+        self.restore_view(anchor);
       }
 
       FeedUpdate::SkippedFeed(name) => {
@@ -326,9 +345,11 @@ impl App {
       }
 
       FeedUpdate::FetchComplete => {
+        let anchor = self.view_anchor();
         self.feeds.clear();
         self.feeds = self.cache.load_all_feeds().unwrap_or_default();
         self.rebuild_display_feeds();
+        self.restore_view(anchor);
         if self.loading_state.is_loading {
           self.loading_state.stop();
         }
@@ -397,28 +418,18 @@ impl App {
           .unwrap_or_default()
       }
 
-      Some(DisplayFeed::Query { name, .. }) => {
-        // Find the query string for this named query feed, then filter
-        // feed_config to only the entries whose tags match.
-        let query_str = self
-          .query_config
-          .iter()
-          .find(|qf| qf.name == *name)
-          .map(|qf| qf.query.clone());
-
-        match query_str {
-          Some(q) => {
-            let filter = query::parse_query(&q);
-            self
-              .feed_config
-              .iter()
-              .filter(|fc| query::config_feed_matches(fc, &filter))
-              .cloned()
-              .collect()
-          }
-          None => vec![],
-        }
-      }
+      Some(DisplayFeed::Query { .. }) => self
+        .query_at(selected)
+        .and_then(|q| query::parse_query(q).ok())
+        .map(|query| {
+          self
+            .feed_config
+            .iter()
+            .filter(|fc| query::config_feed_matches(fc, &query))
+            .cloned()
+            .collect()
+        })
+        .unwrap_or_default(),
 
       None => vec![],
     };
@@ -448,6 +459,8 @@ impl App {
 
   pub fn render(&mut self, frame: &mut Frame) {
     let area = frame.area();
+    // Minus the borders, header and spacing around the content.
+    self.viewport_height = area.height.saturating_sub(4);
     self.next_animation_frame = None;
 
     match self.state {
@@ -506,12 +519,11 @@ impl App {
         }
         self.entry_max_scroll = max_scroll;
         if rendered && self.entry_scroll >= max_scroll {
-          if let Some(real_idx) = self.input.current_entry_relative_index {
-            self.mark_selected_entry_read(real_idx);
-          }
+          self.mark_open_entry_read();
         }
       }
       _ => {
+        let hide_read = self.hides_read();
         feeds_list_view::render(
           frame,
           area,
@@ -531,13 +543,15 @@ impl App {
             feed_errors: &self.feed_errors,
             show_error_popup: self.show_error_popup,
             error_scroll: &mut self.error_scroll,
-            hide_read: self.input.hide_read,
+            hide_read,
             compact_mode: self.compact_mode,
             search_active: self.input.search_active,
             search_query: &self.input.search_query,
             search_cursor: self.input.search_query.cursor,
             search_matches: &self.input.search_matches,
             search_match_cursor: self.input.search_match_cursor,
+            query_prompt: self.input.query_active.then_some(&self.input),
+            marked_entries: &self.marked_entries,
             theme: &self.theme,
           },
         );
@@ -606,9 +620,8 @@ impl App {
       feeds_list_view::render_confirm_popup(frame, area, &message, &self.theme);
     }
 
-    if self.show_confirm_delete_popup {
-      let message = format!("Delete \"{}\"?", self.confirm_delete_entry_title);
-      feeds_list_view::render_confirm_popup(frame, area, &message, &self.theme);
+    if let Some(pending) = &self.pending_delete {
+      feeds_list_view::render_confirm_popup(frame, area, &pending.message, &self.theme);
     }
 
     if self.show_add_feed_popup {
@@ -779,20 +792,14 @@ impl App {
       return;
     }
 
-    if self.show_confirm_delete_popup {
+    if self.pending_delete.is_some() {
       match key.code {
         KeyCode::Char('y') | KeyCode::Char('Y') => {
-          self.show_confirm_delete_popup = false;
-          if let Some((feed_url, title, published)) = self.confirm_delete_entry.take() {
-            self.delete_entry_by_identity(&feed_url, &title, published.as_deref());
+          if let Some(pending) = self.pending_delete.take() {
+            self.delete_entries(pending.keys);
           }
-          self.confirm_delete_entry_title.clear();
         }
-        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-          self.show_confirm_delete_popup = false;
-          self.confirm_delete_entry = None;
-          self.confirm_delete_entry_title.clear();
-        }
+        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.pending_delete = None,
         _ => {} // ignore all other keys while popup is open
       }
       return;
@@ -858,6 +865,36 @@ impl App {
       return;
     }
 
+    if self.input.query_active {
+      self.handle_query_key(key);
+      return;
+    }
+
+    // Ctrl chords come first: the plain arms below ignore modifiers.
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+      let handled = match key.code {
+        KeyCode::Char('d') => {
+          self.handle_half_page(true);
+          true
+        }
+        KeyCode::Char('u') => {
+          self.handle_half_page(false);
+          true
+        }
+        KeyCode::Char('z') => {
+          if self.state != AppState::ViewingEntry {
+            self.undo_delete();
+          }
+          true
+        }
+        _ => false,
+      };
+      if handled {
+        self.input.cancel_sequence();
+        return;
+      }
+    }
+
     match key.code {
       KeyCode::Char('q') | KeyCode::Char('Q') => {
         if self.state == AppState::ViewingEntry {
@@ -878,6 +915,7 @@ impl App {
       }
       KeyCode::Char('u') | KeyCode::Char('U') => {
         self.input.cancel_sequence();
+        self.marked_entries.clear();
         self.input.hide_read = !self.input.hide_read;
         self.invalidate_visible_indices();
         // Reset selection so it doesn't point out-of-bounds in the filtered list
@@ -894,22 +932,31 @@ impl App {
       KeyCode::Char('c') | KeyCode::Char('C') => {
         self.compact_mode = !self.compact_mode;
       }
-      KeyCode::Char('m') | KeyCode::Char('M') => match self.state {
-        AppState::BrowsingEntries => {
-          if let Some(visible_idx) = self.entry_list_state.selected() {
-            let real_idx = self
-              .visible_to_real_entry_idx(visible_idx)
-              .unwrap_or(visible_idx);
-            self.toggle_selected_entry_read(real_idx);
-          }
+      KeyCode::Char('m') | KeyCode::Char('M') => self.toggle_read(),
+      KeyCode::Char('f') => self.toggle_starred(),
+      KeyCode::Char('F') => {
+        if self.state == AppState::BrowsingFeeds {
+          self.input.cancel_sequence();
+          self.open_query(display::FAVOURITES_QUERY.to_string());
         }
-        AppState::ViewingEntry => {
-          if let Some(real_idx) = self.input.current_entry_relative_index {
-            self.toggle_selected_entry_read(real_idx);
-          }
+      }
+      KeyCode::Char(' ') => {
+        if self.state == AppState::BrowsingEntries {
+          self.input.cancel_sequence();
+          self.toggle_mark();
         }
-        _ => {}
-      },
+      }
+      KeyCode::Char('V') => {
+        if self.state == AppState::BrowsingEntries {
+          self.toggle_mark_all();
+        }
+      }
+      KeyCode::Esc => {
+        self.input.cancel_sequence();
+        if self.state == AppState::BrowsingEntries {
+          self.marked_entries.clear();
+        }
+      }
       KeyCode::Char('A') => match self.state {
         AppState::BrowsingFeeds | AppState::BrowsingEntries | AppState::ViewingEntry => {
           self.request_mark_feed_read();
@@ -917,19 +964,7 @@ impl App {
         #[allow(unreachable_patterns)]
         _ => {}
       },
-      KeyCode::Char('D') => match self.state {
-        AppState::BrowsingEntries => {
-          if let Some(real_idx) = self.resolve_current_entry_idx() {
-            self.request_delete_selected_entry(real_idx);
-          }
-        }
-        AppState::ViewingEntry => {
-          if let Some(real_idx) = self.input.current_entry_relative_index {
-            self.request_delete_selected_entry(real_idx);
-          }
-        }
-        _ => {}
-      },
+      KeyCode::Char('D') => self.request_delete(),
       KeyCode::Char('o') | KeyCode::Char('O') => match self.state {
         AppState::BrowsingEntries | AppState::ViewingEntry => {
           self.open_current_entry_in_browser();
@@ -960,6 +995,9 @@ impl App {
       KeyCode::Char('s') | KeyCode::Char('S') => {
         if self.state == AppState::ViewingEntry {
           self.open_save_popup();
+        } else if key.code == KeyCode::Char('s') {
+          self.input.cancel_sequence();
+          self.open_query_prompt();
         }
       }
       KeyCode::Char('y') => match self.state {
@@ -1024,6 +1062,20 @@ impl App {
         self.input.cancel_sequence();
         self.handle_back();
       }
+      KeyCode::PageDown => {
+        self.input.cancel_sequence();
+        self.handle_half_page(true);
+      }
+      KeyCode::PageUp => {
+        self.input.cancel_sequence();
+        self.handle_half_page(false);
+      }
+      KeyCode::Char('J') | KeyCode::Char('K') => {
+        self.input.cancel_sequence();
+        if self.state == AppState::ViewingEntry {
+          self.step_entry(key.code == KeyCode::Char('J'));
+        }
+      }
       KeyCode::Home => {
         self.input.cancel_sequence();
         self.handle_go_top();
@@ -1067,12 +1119,14 @@ mod tests {
       feed_url: None,
       read,
       scroll_position: 0,
+      starred: false,
     }
   }
 
   fn make_feed(url: &str, title: &str, entries: Vec<FeedEntry>) -> Feed {
     Feed {
       url: url.to_string(),
+      archived: false,
       title: title.to_string(),
       entries,
       tags: None,
@@ -1799,8 +1853,8 @@ mod tests {
 
     app.handle_key(KeyEvent::from(KeyCode::Enter)); // BrowsingEntries
     app.handle_key(KeyEvent::from(KeyCode::Char('D')));
-    assert!(app.show_confirm_delete_popup);
-    assert_eq!(app.confirm_delete_entry_title, "Post 1");
+    assert!(app.pending_delete.is_some());
+    assert_eq!(app.pending_delete.unwrap().message, "Delete \"Post 1\"?");
   }
 
   #[test]
@@ -1838,10 +1892,10 @@ mod tests {
 
     app.handle_key(KeyEvent::from(KeyCode::Enter)); // BrowsingEntries
     app.handle_key(KeyEvent::from(KeyCode::Char('D')));
-    assert!(app.show_confirm_delete_popup);
+    assert!(app.pending_delete.is_some());
 
     app.handle_key(KeyEvent::from(KeyCode::Char('y')));
-    assert!(!app.show_confirm_delete_popup);
+    assert!(app.pending_delete.is_none());
     assert_eq!(app.feeds[0].entries.len(), 1);
     assert_eq!(app.feeds[0].entries[0].title, "Post 2");
   }
@@ -1857,10 +1911,10 @@ mod tests {
 
     app.handle_key(KeyEvent::from(KeyCode::Enter)); // BrowsingEntries
     app.handle_key(KeyEvent::from(KeyCode::Char('D')));
-    assert!(app.show_confirm_delete_popup);
+    assert!(app.pending_delete.is_some());
 
     app.handle_key(KeyEvent::from(KeyCode::Char('n')));
-    assert!(!app.show_confirm_delete_popup);
+    assert!(app.pending_delete.is_none());
     assert_eq!(app.feeds[0].entries.len(), 1);
   }
 
@@ -1988,7 +2042,7 @@ mod tests {
     assert!(app.display_feeds[app.feed_index].is_query());
 
     app.handle_key(KeyEvent::from(KeyCode::Char('D')));
-    assert!(app.show_confirm_delete_popup);
+    assert!(app.pending_delete.is_some());
     app.handle_key(KeyEvent::from(KeyCode::Char('y')));
 
     // Removed from the canonical feed...
@@ -2919,5 +2973,457 @@ mod tests {
     assert!(written.contains("published: \"2024-01-01T00:00:00Z\"\n"));
     assert!(written.contains("link: \"https://example.com/post-1\"\n"));
     assert!(written.ends_with("---\n\nBody text"));
+  }
+
+  // ─── Queries, favourites, marks and refresh stability ──────────────────
+
+  /// App whose feeds are also in its cache, as after a normal startup.
+  fn make_cached_app(feeds: Vec<Feed>, queries: Vec<QueryFeed>) -> App {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let cache = crate::cache::FeedCache::new_in_memory().unwrap();
+    for (i, feed) in feeds.iter().enumerate() {
+      cache.save_feed(feed, i, None).unwrap();
+    }
+    let feeds = cache.load_all_feeds().unwrap();
+    let scratch = test_scratch_dir();
+    App::new(
+      feeds,
+      GeneralConfig::default(),
+      UiConfig {
+        show_read_entries: true,
+        ..Default::default()
+      },
+      vec![],
+      queries,
+      tx,
+      cache,
+      scratch.join("feeds.toml"),
+      scratch.join("images"),
+      test_picker(),
+    )
+  }
+
+  /// Feed with entries `A`, `B`, `C`…, newest first.
+  fn lettered_feed(url: &str, count: u8) -> Feed {
+    let entries = (0..count)
+      .map(|i| {
+        make_entry(
+          &char::from(b'A' + i).to_string(),
+          Some(&format!("2024-01-{:02}T00:00:00Z", 28 - i)),
+          false,
+        )
+      })
+      .collect();
+    make_feed(url, url, entries)
+  }
+
+  fn press(app: &mut App, keys: &str) {
+    for c in keys.chars() {
+      app.handle_key(KeyEvent::from(match c {
+        '\n' => KeyCode::Enter,
+        '\x1b' => KeyCode::Esc,
+        '\x08' => KeyCode::Backspace,
+        c => KeyCode::Char(c),
+      }));
+    }
+  }
+
+  fn press_ctrl(app: &mut App, c: char) {
+    app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+  }
+
+  fn draw(app: &mut App) -> String {
+    let backend = ratatui::backend::TestBackend::new(100, 24);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    terminal.backend().to_string()
+  }
+
+  /// Titles in the open list, in order, ignoring the hide-read filter.
+  fn listed(app: &App) -> Vec<&str> {
+    app.display_feeds[app.feed_index]
+      .entries(&app.feeds)
+      .iter()
+      .map(|e| e.title.as_str())
+      .collect()
+  }
+
+  fn open_title(app: &App) -> &str {
+    listed(app)[app.input.current_entry_relative_index.unwrap()]
+  }
+
+  fn selected_title(app: &App) -> &str {
+    listed(app)[app.resolve_current_entry_idx().unwrap()]
+  }
+
+  /// The same feed as re-fetched later, with one newer entry on top.
+  fn with_newer_entry(mut feed: Feed) -> Feed {
+    let newer = make_entry("Newer", Some("2024-02-01T00:00:00Z"), false);
+    feed.entries.insert(0, newer);
+    feed
+  }
+
+  #[test]
+  fn test_refresh_keeps_selected_and_open_entry() {
+    let feed = lettered_feed("http://a", 3);
+    for update in [
+      FeedUpdate::UpdateSingle(with_newer_entry(feed.clone())),
+      FeedUpdate::Replace(vec![with_newer_entry(feed.clone())]),
+    ] {
+      let mut app = make_cached_app(vec![feed.clone()], vec![]);
+      press(&mut app, "\nj");
+      app.handle_feed_update(update.clone());
+      assert_eq!(listed(&app), ["Newer", "A", "B", "C"]);
+      assert_eq!(selected_title(&app), "B");
+
+      let mut app = make_cached_app(vec![feed.clone()], vec![]);
+      press(&mut app, "\nj\n");
+      app.handle_feed_update(update);
+      assert_eq!(app.state, AppState::ViewingEntry);
+      assert_eq!(open_title(&app), "B");
+      press(&mut app, "h");
+      assert_eq!(selected_title(&app), "B");
+    }
+  }
+
+  #[test]
+  fn test_refresh_keeps_open_entry_that_left_the_query() {
+    let feed = lettered_feed("http://a", 3);
+    let mut app = make_cached_app(vec![feed.clone()], vec![]);
+    press(&mut app, "s+unread\nj\n");
+    draw(&mut app); // Short entry: reaching its bottom marks it read.
+    assert!(app.feeds[0].entries[1].read);
+
+    app.handle_feed_update(FeedUpdate::UpdateSingle(with_newer_entry(feed)));
+    assert_eq!(app.state, AppState::ViewingEntry);
+    assert_eq!(open_title(&app), "B");
+
+    // Once closed, the next rebuild drops it.
+    press(&mut app, "h");
+    app.handle_feed_update(FeedUpdate::FetchComplete);
+    assert_eq!(listed(&app), ["Newer", "A", "C"]);
+  }
+
+  #[test]
+  fn test_refresh_removing_open_feed_returns_to_feed_list() {
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 1)], vec![]);
+    press(&mut app, "\n\n");
+    app.cache.remove_dead_feeds(&[]).unwrap();
+    app.handle_feed_update(FeedUpdate::FetchComplete);
+    assert_eq!(app.state, AppState::BrowsingFeeds);
+    draw(&mut app);
+  }
+
+  #[test]
+  fn test_query_prompt_filters_by_tag_and_returns() {
+    let mut rust = make_feed("http://r", "Rust", vec![make_entry("R", None, false)]);
+    rust.tags = Some(vec!["blog".into()]);
+    let mut lisp = make_feed("http://l", "Lisp", vec![make_entry("L", None, false)]);
+    lisp.tags = Some(vec!["blog".into(), "emacs".into()]);
+    let mut app = make_cached_app(vec![rust, lisp], vec![]);
+
+    press(&mut app, "js+blog -emacs");
+    assert!(draw(&mut app).contains("[1 matching]"));
+    press(&mut app, "\n");
+    assert_eq!(app.state, AppState::BrowsingEntries);
+    assert_eq!(listed(&app), ["R"]);
+
+    // Pre-filled for refining; Esc leaves the view as it was.
+    press(&mut app, "s");
+    assert_eq!(app.input.query_input, "+blog -emacs");
+    press(&mut app, "\x1b");
+    assert_eq!(listed(&app), ["R"]);
+
+    press(&mut app, "h");
+    assert_eq!(app.state, AppState::BrowsingFeeds);
+    assert_eq!(app.feed_index, 1);
+    assert!(app.active_query.is_none());
+  }
+
+  #[test]
+  fn test_query_prompt_rejects_malformed_query() {
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 1)], vec![]);
+    press(&mut app, "s@soon\n");
+    assert!(app.input.query_active);
+    assert_eq!(app.state, AppState::BrowsingFeeds);
+    assert!(draw(&mut app).contains("invalid age '@soon'"));
+    // Typing must not trigger normal key bindings.
+    press(&mut app, "q");
+    assert!(!app.should_exit());
+  }
+
+  #[test]
+  fn test_malformed_config_query_is_reported() {
+    let app = make_cached_app(
+      vec![],
+      vec![QueryFeed {
+        name: "Broken".into(),
+        query: "+".into(),
+      }],
+    );
+    assert_eq!(app.feed_errors.len(), 1);
+    assert!(app.feed_errors[0].name.contains("Broken"));
+  }
+
+  #[tokio::test]
+  async fn test_refresh_selected_works_in_open_query() {
+    let mut app = make_cached_app(vec![lettered_feed("http://127.0.0.1:1", 1)], vec![]);
+    app.feed_config = vec![FeedConfig {
+      link: "http://127.0.0.1:1".into(),
+      ..Default::default()
+    }];
+    press(&mut app, "s+unread\nr");
+    assert!(app.loading_state.is_loading);
+  }
+
+  #[test]
+  fn test_favourite_toggle_and_view() {
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 3)], vec![]);
+    press(&mut app, "\njf");
+    assert!(app.feeds[0].entries[1].starred);
+    assert!(draw(&mut app).contains("★ B"));
+
+    press(&mut app, "hF");
+    assert_eq!(listed(&app), ["B"]);
+    assert!(draw(&mut app).contains("Favourites"));
+
+    press(&mut app, "\n");
+    assert!(draw(&mut app).contains("★ B"));
+    press(&mut app, "f");
+    assert!(!app.cache.load_all_feeds().unwrap()[0].entries[1].starred);
+  }
+
+  #[test]
+  fn test_archived_feed_only_shows_in_favourites() {
+    let mut gone = lettered_feed("http://gone", 2);
+    gone.tags = Some(vec!["old".into()]);
+    let mut app = make_cached_app(vec![gone, lettered_feed("http://a", 1)], vec![]);
+    press(&mut app, "\nfh");
+    app.cache.remove_dead_feeds(&["http://a"]).unwrap();
+    app.handle_feed_update(FeedUpdate::FetchComplete);
+
+    assert_eq!(app.display_feeds.len(), 1);
+    assert_eq!(app.display_feeds[0].title(&app.feeds), "http://a");
+    assert!(app.tag_list.is_empty());
+    press(&mut app, "F");
+    assert_eq!(listed(&app), ["A"]);
+    // Still a normal entry: it can be opened and deleted.
+    press(&mut app, "\nDy");
+    assert!(listed(&app).is_empty());
+  }
+
+  #[test]
+  fn test_batch_delete_and_undo() {
+    let feed = lettered_feed("http://a", 5);
+    let mut app = make_cached_app(vec![feed.clone()], vec![]);
+    press(&mut app, "\nf  "); // favourite A, mark A and B
+    assert_eq!(app.marked_entries.len(), 2);
+    let screen = draw(&mut app);
+    assert!(screen.contains("● ★ A") && screen.contains("2 marked"));
+
+    press(&mut app, "D");
+    assert!(draw(&mut app).contains("Delete 2 entries (1 favourite)?"));
+    press(&mut app, "y");
+    assert_eq!(listed(&app), ["C", "D", "E"]);
+    assert!(app.marked_entries.is_empty());
+
+    press(&mut app, "Dy"); // nothing marked: only the selected entry (E or C)
+    assert_eq!(listed(&app).len(), 2);
+
+    press_ctrl(&mut app, 'z');
+    assert_eq!(listed(&app), ["C", "D", "E"]);
+    press_ctrl(&mut app, 'z');
+    assert_eq!(listed(&app), ["A", "B", "C", "D", "E"]);
+    assert!(app.feeds[0].entries[0].starred);
+    press_ctrl(&mut app, 'z'); // nothing left to undo
+
+    app.handle_feed_update(FeedUpdate::UpdateSingle(feed));
+    assert_eq!(listed(&app).len(), 5);
+  }
+
+  #[test]
+  fn test_undo_after_deleting_everything_restores_selection() {
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 2)], vec![]);
+    press(&mut app, "\nVDy");
+    assert_eq!(app.entry_list_state.selected(), None);
+    press_ctrl(&mut app, 'z');
+    assert_eq!(app.entry_list_state.selected(), Some(0));
+  }
+
+  #[test]
+  fn test_mark_all_toggles_and_esc_clears() {
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 3)], vec![]);
+    press(&mut app, "\n V");
+    assert_eq!(app.marked_entries.len(), 3);
+    press(&mut app, "V");
+    assert!(app.marked_entries.is_empty());
+    press(&mut app, " \x1b");
+    assert!(app.marked_entries.is_empty());
+    press(&mut app, " h");
+    assert!(app.marked_entries.is_empty());
+  }
+
+  #[test]
+  fn test_toggle_read_on_mixed_marks_sets_all() {
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 3)], vec![]);
+    press(&mut app, "\nmVm");
+    assert!(app.feeds[0].entries.iter().all(|e| e.read));
+    press(&mut app, "m");
+    assert!(app.feeds[0].entries.iter().all(|e| !e.read));
+  }
+
+  #[test]
+  fn test_hidden_entries_are_never_acted_on() {
+    // Marked, then hidden by toggling the filter.
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 3)], vec![]);
+    press(&mut app, "\nm uDy");
+    assert_eq!(listed(&app).len(), 2);
+    assert!(listed(&app).contains(&"A"));
+
+    // Marked, then hidden because the action itself made them read.
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 3)], vec![]);
+    press(&mut app, "\nu  m");
+    assert!(app.marked_entries.is_empty());
+    press(&mut app, "Dy");
+    assert_eq!(listed(&app), ["A", "B"]);
+  }
+
+  #[test]
+  fn test_half_page_movement_does_not_toggle_hide_read() {
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 26)], vec![]);
+    press(&mut app, "\n");
+    draw(&mut app); // 24 rows, so half a page is 10
+    press_ctrl(&mut app, 'd');
+    assert_eq!(app.entry_list_state.selected(), Some(10));
+    app.handle_key(KeyEvent::from(KeyCode::PageDown));
+    app.handle_key(KeyEvent::from(KeyCode::PageDown));
+    assert_eq!(app.entry_list_state.selected(), Some(25));
+    press_ctrl(&mut app, 'u');
+    assert_eq!(app.entry_list_state.selected(), Some(15));
+    assert!(!app.input.hide_read);
+  }
+
+  #[test]
+  fn test_half_page_in_empty_lists() {
+    let mut app = make_cached_app(vec![], vec![]);
+    press_ctrl(&mut app, 'd');
+    press(&mut app, "t");
+    press_ctrl(&mut app, 'd');
+    press_ctrl(&mut app, 'u');
+    assert_eq!(app.feed_index, 0);
+  }
+
+  #[test]
+  fn test_step_between_entries_in_reader() {
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 3)], vec![]);
+    press(&mut app, "\n\nK");
+    assert_eq!(open_title(&app), "A");
+    press(&mut app, "JJJ");
+    assert_eq!(open_title(&app), "C");
+    press(&mut app, "K");
+    assert_eq!(open_title(&app), "B");
+    press(&mut app, "h");
+    assert_eq!(selected_title(&app), "B");
+  }
+
+  #[test]
+  fn test_step_between_entries_with_read_hidden() {
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 3)], vec![]);
+    press(&mut app, "\nu\n");
+    // Each render reaches the bottom and marks the open entry read, hiding it.
+    for expected in ["A", "B", "C"] {
+      draw(&mut app);
+      assert_eq!(open_title(&app), expected);
+      press(&mut app, "J");
+    }
+    assert_eq!(open_title(&app), "C");
+    press(&mut app, "K"); // everything else is hidden
+    assert_eq!(open_title(&app), "C");
+    press(&mut app, "h");
+    assert_eq!(app.entry_list_state.selected(), None);
+  }
+
+  #[test]
+  fn test_add_feed_rejected_while_loading_changes_nothing() {
+    let mut app = make_cached_app(vec![], vec![]);
+    press(&mut app, "ahttp://x");
+    app.loading_state.is_loading = true;
+    press(&mut app, "\n\n");
+    assert!(app.show_add_feed_popup);
+    assert!(app.add_feed_form.error.is_some());
+    assert!(app.feed_config.is_empty());
+  }
+
+  #[test]
+  fn test_tag_view_can_be_refined_in_prompt() {
+    let mut rust = make_feed("http://r", "Rust", vec![make_entry("R", None, false)]);
+    rust.tags = Some(vec!["blog".into()]);
+    let mut lisp = make_feed("http://l", "Lisp", vec![make_entry("L", None, false)]);
+    lisp.tags = Some(vec!["blog".into(), "emacs".into()]);
+    let mut app = make_cached_app(vec![rust, lisp], vec![]);
+    press(&mut app, "t\n");
+    assert_eq!(listed(&app).len(), 2);
+    press(&mut app, "s -emacs\n");
+    assert_eq!(listed(&app), ["R"]);
+  }
+
+  #[test]
+  fn test_keys_do_nothing_when_every_entry_is_hidden() {
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 2)], vec![]);
+    press(&mut app, "\nVmu");
+    assert!(app.visible_entry_indices().is_empty());
+    press(&mut app, "Gf mD");
+    assert!(app.pending_delete.is_none());
+    assert!(app.marked_entries.is_empty());
+    assert!(app.feeds[0].entries.iter().all(|e| e.read && !e.starred));
+  }
+
+  #[test]
+  fn test_marks_survive_opening_an_entry() {
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 3)], vec![]);
+    press(&mut app, "\n  \n\x1bh");
+    assert_eq!(app.state, AppState::BrowsingEntries);
+    assert_eq!(app.marked_entries.len(), 2);
+  }
+
+  #[test]
+  fn test_favourites_and_read_queries_ignore_hide_read() {
+    let queries = vec![QueryFeed {
+      name: "Done".into(),
+      query: "-unread".into(),
+    }];
+    let mut app = make_cached_app(vec![lettered_feed("http://a", 3)], queries);
+    press(&mut app, "j\nmfh"); // A is read and a favourite
+    press(&mut app, "u");
+
+    // Favourites, a typed query and a configured one all show the read entry.
+    press(&mut app, "F");
+    assert_eq!(app.visible_entry_indices().len(), 1);
+    assert!(draw(&mut app).contains("★ A"));
+    press(&mut app, "hs-unread\n");
+    assert_eq!(app.visible_entry_indices().len(), 1);
+    press(&mut app, "hk\n");
+    assert_eq!(selected_title(&app), "A");
+    assert!(draw(&mut app).contains("★ A"));
+
+    // A +unread view follows the filter: on, a read entry goes right away.
+    for query in ["+unread", "+unread -starred"] {
+      press(&mut app, &format!("hs{query}\n"));
+      assert_eq!(app.visible_entry_indices().len(), 2);
+      press(&mut app, "m");
+      assert_eq!(app.visible_entry_indices().len(), 1);
+      press(&mut app, "um"); // Off, it is still listed; make it unread again.
+      assert_eq!(app.visible_entry_indices().len(), 2);
+      press(&mut app, "mm");
+      assert_eq!(app.visible_entry_indices().len(), 2);
+      press(&mut app, "u");
+    }
+    press(&mut app, "m");
+
+    // Other queries and regular feeds still hide read entries.
+    press(&mut app, "hs*\n");
+    assert_eq!(app.visible_entry_indices().len(), 1);
+    press(&mut app, "hj\n");
+    assert_eq!(app.visible_entry_indices().len(), 1);
   }
 }
