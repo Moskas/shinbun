@@ -229,7 +229,7 @@ A complete example Solarized Dark theme is available in [[./examples/solarized_d
 | =e=                           | Show feed errors           |
 | =i=                           | Toggle image rendering     |
 | =c=                           | Toggle compact mode        |
-| =?=                           | Toggle help                |
+| =?=                           | Toggle help (=/= searches it, any other key closes it) |
 | =q=                           | Quit                       |
 
 =m=, =f= and =D= act on the marked entries, or on the selected one when none are marked. Deletes can be undone until shinbun is closed.

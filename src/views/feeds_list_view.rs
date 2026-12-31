@@ -799,7 +799,7 @@ fn render_query_prompt(frame: &mut Frame, area: Rect, input: &InputState, theme:
 }
 
 /// Draw a one-line text input with a prompt before it and `info` after it.
-fn render_input_line(
+pub(super) fn render_input_line(
   frame: &mut Frame,
   area: Rect,
   prompt: &'static str,

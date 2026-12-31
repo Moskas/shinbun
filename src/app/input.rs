@@ -251,6 +251,10 @@ pub struct InputState {
   pub query_matches: usize,
   /// Why `query_input` does not parse, if it does not.
   pub query_error: Option<String>,
+  /// Search within the help popup. The query keeps filtering after it is
+  /// confirmed; `help_search_active` is only true while it is being typed.
+  pub help_search: TextInput,
+  pub help_search_active: bool,
 }
 
 impl InputState {

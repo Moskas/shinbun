@@ -563,6 +563,10 @@ impl App {
         frame,
         area,
         &mut self.help_scroll,
+        help_view::HelpSearch {
+          query: &self.input.help_search,
+          active: self.input.help_search_active,
+        },
         self.ui_config.show_scrollbar,
         &self.theme,
       );
@@ -640,31 +644,40 @@ impl App {
       self.handle_image_viewer_key(key);
       return;
     }
+    if self.show_help_popup && self.input.help_search_active {
+      self.handle_help_search_key(key);
+      return;
+    }
+
+    // Movement keys scroll the help; any other key only closes it.
     if self.show_help_popup {
+      let half_page = usize::from(self.viewport_height / 2).max(1);
+      let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
       match key.code {
-        KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter => {
-          self.show_help_popup = false;
-          self.help_scroll = 0;
-          return;
-        }
         KeyCode::Down | KeyCode::Char('j') => {
           self.help_scroll = self.help_scroll.saturating_add(1);
-          return;
         }
         KeyCode::Up | KeyCode::Char('k') => {
           self.help_scroll = self.help_scroll.saturating_sub(1);
-          return;
         }
-        KeyCode::Home | KeyCode::Char('g') => {
+        KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(half_page),
+        KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(half_page),
+        KeyCode::Char('d') if ctrl => {
+          self.help_scroll = self.help_scroll.saturating_add(half_page);
+        }
+        KeyCode::Char('u') if ctrl => {
+          self.help_scroll = self.help_scroll.saturating_sub(half_page);
+        }
+        KeyCode::Home | KeyCode::Char('g') => self.help_scroll = 0,
+        KeyCode::End | KeyCode::Char('G') => self.help_scroll = usize::MAX,
+        KeyCode::Char('/') => self.input.help_search_active = true,
+        _ => {
+          self.show_help_popup = false;
           self.help_scroll = 0;
-          return;
+          self.input.help_search.clear();
         }
-        KeyCode::End | KeyCode::Char('G') => {
-          self.help_scroll = usize::MAX;
-          return;
-        }
-        _ => return,
       }
+      return;
     }
 
     if self.show_error_popup {
@@ -1246,12 +1259,59 @@ mod tests {
   }
 
   #[test]
-  fn test_app_help_popup_blocks_other_keys() {
+  fn test_app_help_popup_other_keys_only_close_it() {
     let mut app = make_test_app();
-    app.handle_key(KeyEvent::from(KeyCode::Char('?')));
-    // 'q' should NOT quit while help is open
-    app.handle_key(KeyEvent::from(KeyCode::Char('q')));
+    for c in ['q', 'u', 'a'] {
+      app.handle_key(KeyEvent::from(KeyCode::Char('?')));
+      app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+      assert!(!app.show_help_popup);
+    }
+    // None of them did what they normally do.
     assert!(!app.should_exit());
+    assert!(!app.input.hide_read);
+    assert!(!app.show_add_feed_popup);
+  }
+
+  #[test]
+  fn test_app_help_search() {
+    let mut app = make_test_app();
+    press(&mut app, "?jj/favourite");
+    // Typed letters neither scroll nor close, and results start at the top.
+    assert!(app.show_help_popup);
+    assert_eq!(app.help_scroll, 0);
+    let screen = draw(&mut app);
+    assert!(screen.contains("toggle favourite") && !screen.contains("fuzzy search"));
+
+    // Enter keeps the filter and returns to scrolling; `/` resumes editing.
+    press(&mut app, "\n");
+    assert!(app.show_help_popup && !app.input.help_search_active);
+    assert!(!draw(&mut app).contains("fuzzy search"));
+    press(&mut app, "/\x08");
+    assert_eq!(app.input.help_search, "favourit");
+
+    // Esc drops the search but not the popup, which the next key closes.
+    press(&mut app, "\x1b");
+    assert!(app.show_help_popup);
+    assert!(app.input.help_search.is_empty());
+    press(&mut app, "\x1b");
+    assert!(!app.show_help_popup);
+
+    // Closing with a filter in place forgets it.
+    press(&mut app, "?/x\nq?");
+    assert!(app.show_help_popup && app.input.help_search.is_empty());
+  }
+
+  #[test]
+  fn test_app_help_popup_half_page_scroll() {
+    let mut app = make_test_app();
+    app.viewport_height = 20;
+    app.handle_key(KeyEvent::from(KeyCode::Char('?')));
+    press_ctrl(&mut app, 'd');
+    app.handle_key(KeyEvent::from(KeyCode::PageDown));
+    assert_eq!(app.help_scroll, 20);
+    press_ctrl(&mut app, 'u');
+    app.handle_key(KeyEvent::from(KeyCode::PageUp));
+    assert_eq!(app.help_scroll, 0);
     assert!(app.show_help_popup);
   }
 

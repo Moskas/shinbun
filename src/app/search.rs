@@ -28,7 +28,7 @@ pub fn fuzzy_score(text: &str, pattern: &str) -> Option<u32> {
 ///
 /// Use this in hot loops where the same query is tested against many items so
 /// the pattern string is only lowercased once by the caller.
-pub(super) fn fuzzy_score_lowered_pattern(text: &str, pattern_lower: &str) -> Option<u32> {
+pub(crate) fn fuzzy_score_lowered_pattern(text: &str, pattern_lower: &str) -> Option<u32> {
   if pattern_lower.is_empty() {
     return Some(0);
   }
@@ -265,6 +265,34 @@ impl App {
         self.input.query_error = None;
       }
       Err(error) => self.input.query_error = Some(error),
+    }
+  }
+
+  /// Handle a keypress while typing a search in the help popup.
+  pub(super) fn handle_help_search_key(&mut self, key: KeyEvent) {
+    let input = &mut self.input.help_search;
+    match key.code {
+      KeyCode::Enter => self.input.help_search_active = false,
+      KeyCode::Esc => {
+        input.clear();
+        self.input.help_search_active = false;
+        self.help_scroll = 0;
+      }
+      KeyCode::Down => self.help_scroll = self.help_scroll.saturating_add(1),
+      KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+      KeyCode::Left => input.move_left(),
+      KeyCode::Right => input.move_right(),
+      KeyCode::Home => input.move_home(),
+      KeyCode::End => input.move_end(),
+      KeyCode::Backspace => {
+        input.backspace();
+        self.help_scroll = 0;
+      }
+      KeyCode::Char(c) => {
+        input.insert_char(c);
+        self.help_scroll = 0;
+      }
+      _ => {}
     }
   }
 
